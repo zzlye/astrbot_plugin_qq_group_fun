@@ -885,6 +885,139 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
             message="刚把群里发刷单广告的消息撤啦，顺手禁言冷静一下，大家别发广告哦～",
         )
 
+    async def test_whole_ban_permissions_owner_and_group_owner_only(self):
+        """验证全员禁言开关仅限固定主人或本群群主，普通管理员与普通成员一律拒绝。"""
+        bot = SimpleNamespace(call_action=AsyncMock(return_value={"status": "ok"}))
+        plugin = make_plugin({"group_admin_whitelist": [GROUP]})
+
+        # 普通成员被拒
+        ev_member = make_group_event([Plain("开全员禁言")], sender=MEMBER, role="member", bot=bot)
+        await plugin.set_qq_group_whole_ban(ev_member, enable=True)
+        self.assertEqual(ev_member.get_extra(ADMIN_RESULT_KEY), ("whole_ban", "permission_denied"))
+        bot.call_action.assert_not_awaited()
+
+        # 普通管理员被拒（全员禁言限主人或群主）
+        ev_admin = make_group_event([Plain("开全员禁言")], sender=ADMIN, role="admin", bot=bot)
+        await plugin.set_qq_group_whole_ban(ev_admin, enable=True)
+        self.assertEqual(ev_admin.get_extra(ADMIN_RESULT_KEY), ("whole_ban", "permission_denied"))
+        bot.call_action.assert_not_awaited()
+
+        # 本群群主允许开启
+        ev_gowner = make_group_event([Plain("开启全员禁言")], sender="100000099", role="owner", bot=bot)
+        await plugin.set_qq_group_whole_ban(ev_gowner, enable=True)
+        self.assertEqual(ev_gowner.get_extra(ADMIN_RESULT_KEY), ("whole_ban", "success"))
+        bot.call_action.assert_any_await(
+            action="set_group_whole_ban", group_id=int(GROUP), enable=True
+        )
+
+        # 固定主人允许解除
+        ev_owner = make_group_event([Plain("解除全员禁言")], sender=OWNER, role="member", bot=bot)
+        await plugin.set_qq_group_whole_ban(ev_owner, enable=False)
+        self.assertEqual(ev_owner.get_extra(ADMIN_RESULT_KEY), ("whole_ban", "success"))
+        bot.call_action.assert_any_await(
+            action="set_group_whole_ban", group_id=int(GROUP), enable=False
+        )
+
+    async def test_bidirectional_poke_active_tool_and_passive_poke_back(self):
+        """验证双向戳一戳：主动免@戳群友+冷却，以及被戳时自动戳回去、按人设回应与防循环保护。"""
+        members = [
+            {"user_id": int(OWNER), "nickname": "大主人", "card": "群主", "role": "owner"},
+            {"user_id": int(MEMBER), "nickname": "阿明", "card": "阿明同学", "role": "member"},
+            {"user_id": int(TARGET), "nickname": "小橘", "card": "小橘猫", "role": "member"},
+        ]
+
+        async def fake_action(action, **kw):
+            if action == "get_group_member_list":
+                return members
+            if action == "get_group_member_info":
+                uid = int(kw.get("user_id", 0))
+                for m in members:
+                    if m["user_id"] == uid:
+                        return m
+                return {"user_id": uid, "nickname": str(uid), "card": "", "role": "member"}
+            return {"status": "ok"}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        reply_provider = SimpleNamespace(
+            text_chat=AsyncMock(return_value=SimpleNamespace(completion_text="嘿嘿，别老戳我啦～我也戳回去！"))
+        )
+        ctx = SimpleNamespace(
+            get_provider_by_id=lambda pid: None,
+            get_using_provider_async=AsyncMock(return_value=reply_provider),
+            persona_mgr=SimpleNamespace(
+                get_default_persona_v3=AsyncMock(return_value={"prompt": "活泼俏皮人设"})
+            ),
+        )
+        plugin = make_plugin(
+            {
+                "poke_interaction_enabled": True,
+                "poke_back_probability": 100,
+                "poke_reply_probability": 100,
+                "poke_cooldown_seconds": 60,
+            },
+            context=ctx,
+        )
+
+        # 1. 主动免 @ 戳人（普通成员戳小橘）
+        ev_active = make_group_event([Plain("帮我戳一下小橘")], sender=MEMBER, role="member", bot=bot)
+        await plugin.poke_qq_member(ev_active, target_name="小橘")
+        self.assertEqual(ev_active.get_extra(ADMIN_RESULT_KEY), ("poke", "success"))
+        bot.call_action.assert_any_await(action="group_poke", group_id=int(GROUP), user_id=int(TARGET))
+
+        # 普通成员冷却期内再次戳人被限频
+        ev_active2 = make_group_event([Plain("再戳一下小橘")], sender=MEMBER, role="member", bot=bot)
+        await plugin.poke_qq_member(ev_active2, target_name="小橘")
+        self.assertEqual(ev_active2.get_extra(ADMIN_RESULT_KEY), ("poke", "cooldown"))
+
+        # 固定主人不受冷却限制，且支持戳自己（self）
+        ev_owner_poke = make_group_event([Plain("戳我一下")], sender=OWNER, role="owner", bot=bot)
+        await plugin.poke_qq_member(ev_owner_poke, target_qq="self")
+        self.assertEqual(ev_owner_poke.get_extra(ADMIN_RESULT_KEY), ("poke", "success"))
+        bot.call_action.assert_any_await(action="group_poke", group_id=int(GROUP), user_id=int(OWNER))
+
+        # 2. 被动收到群友戳一戳机器人 -> 自动戳回去 + 人设自然回应 + 阻止默认空聊
+        bot.call_action.reset_mock()
+        reply_provider.text_chat.reset_mock()
+        poke_ev = make_group_event([], sender=TARGET, role="member", bot=bot)
+        poke_ev.message_obj.raw_message = {
+            "post_type": "notice",
+            "notice_type": "notify",
+            "sub_type": "poke",
+            "group_id": int(GROUP),
+            "user_id": int(TARGET),
+            "target_id": int(BOT),
+            "self_id": int(BOT),
+        }
+        poke_ev.stopped = False
+        poke_ev.stop_event = lambda: setattr(poke_ev, "stopped", True)
+        await plugin.monitor_group_admin_events(poke_ev)
+        self.assertTrue(poke_ev.stopped)
+        poke_res = poke_ev.get_extra("_qqfun_poke_notice_result")
+        self.assertEqual(poke_res, {"from": TARGET, "poked_back": True, "replied": True})
+        bot.call_action.assert_any_await(action="group_poke", group_id=int(GROUP), user_id=int(TARGET))
+        reply_provider.text_chat.assert_awaited_once()
+
+        # 冷却期内同人再次戳机器人静默忽略防刷屏
+        bot.call_action.reset_mock()
+        poke_ev_spam = make_group_event([], sender=TARGET, role="member", bot=bot)
+        poke_ev_spam.message_obj.raw_message = dict(poke_ev.message_obj.raw_message)
+        await plugin.monitor_group_admin_events(poke_ev_spam)
+        bot.call_action.assert_not_awaited()
+
+        # 群友互戳（target != bot）或机器人自己回显（user == bot）全部忽略防死循环
+        other_poke = make_group_event([], sender=MEMBER, role="member", bot=bot)
+        other_poke.message_obj.raw_message = {
+            "post_type": "notice",
+            "notice_type": "notify",
+            "sub_type": "poke",
+            "group_id": int(GROUP),
+            "user_id": int(MEMBER),
+            "target_id": int(TARGET),
+            "self_id": int(BOT),
+        }
+        await plugin.monitor_group_admin_events(other_poke)
+        bot.call_action.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

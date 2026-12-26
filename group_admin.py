@@ -8,6 +8,7 @@ from difflib import SequenceMatcher
 import html
 import json
 import os
+import random
 import re
 import time
 
@@ -43,13 +44,22 @@ from .qq_faces import (
 
 
 BAN_TOOL = "ban_qq_member"
+WHOLE_BAN_TOOL = "set_qq_group_whole_ban"
 RECALL_TOOL = "recall_qq_message"
 KICK_TOOL = "kick_qq_member"
 SET_CARD_TOOL = "set_qq_group_card"
 GET_NOTICE_TOOL = "get_qq_group_notice"
 SEND_NOTICE_TOOL = "send_qq_group_notice"
 QUERY_MEMBER_TOOL = "query_qq_member"
-ADMIN_TOOLS = (BAN_TOOL, RECALL_TOOL, KICK_TOOL, SET_CARD_TOOL, SEND_NOTICE_TOOL)
+POKE_TOOL = "poke_qq_member"
+ADMIN_TOOLS = (
+    BAN_TOOL,
+    WHOLE_BAN_TOOL,
+    RECALL_TOOL,
+    KICK_TOOL,
+    SET_CARD_TOOL,
+    SEND_NOTICE_TOOL,
+)
 
 ADMIN_ATTEMPT_PREFIX = "_qqfun_admin_attempted_"
 ADMIN_FALLBACK_PREFIX = "_qqfun_admin_fallback_"
@@ -345,6 +355,45 @@ def admin_group_allowed(group_id: str, config: dict) -> bool:
         return False
     allowed = normalize_qq_list(config.get("group_admin_whitelist", []))
     return not allowed or gid in allowed
+
+
+def fun_group_allowed(group_id: str, config: dict) -> bool:
+    """判断当前群是否在趣味互动白名单（group_whitelist）中；留空表示允许全部群。"""
+    gid = normalize_qq(group_id)
+    if not gid:
+        return False
+    allowed = normalize_qq_list(config.get("group_whitelist", []))
+    return not allowed or gid in allowed
+
+
+async def _send_group_poke(bot, group_id: str, target_qq: str) -> None:
+    """调用 OneBot/NapCat 群戳一戳接口，优先 group_poke，失败时兼容回退 send_poke。"""
+    gid_int = int(group_id)
+    uid_int = int(target_qq)
+    try:
+        res = await asyncio.wait_for(
+            bot.call_action(action="group_poke", group_id=gid_int, user_id=uid_int),
+            timeout=5.0,
+        )
+        if isinstance(res, dict) and (
+            res.get("status") == "failed"
+            or (res.get("retcode") is not None and res.get("retcode") != 0)
+        ):
+            raise RuntimeError(extract_action_error_text(res) or "group_poke 返回失败")
+        return
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # 部分 OneBot 端仅注册了 send_poke，尝试兼容回退一次。
+        res2 = await asyncio.wait_for(
+            bot.call_action(action="send_poke", group_id=gid_int, user_id=uid_int),
+            timeout=5.0,
+        )
+        if isinstance(res2, dict) and (
+            res2.get("status") == "failed"
+            or (res2.get("retcode") is not None and res2.get("retcode") != 0)
+        ):
+            raise RuntimeError(extract_action_error_text(res2) or "send_poke 返回失败")
 
 
 async def resolve_verified_identity(event, owner_qq: str) -> Identity:
@@ -928,6 +977,7 @@ class GroupAdminService:
         self._member_list_cache: dict[str, tuple[float, list[dict]]] = {}
         self._notice_cache: dict[str, tuple[float, list[dict]]] = {}
         self._summary_cooldowns: dict[str, float] = {}
+        self._poke_cooldowns: dict[tuple[str, str], float] = {}
         self._recent_events: dict[str, deque[RecentGroupEvent]] = {}
 
     def record_group_message(self, event) -> RecentGroupMessage | None:
@@ -1916,11 +1966,25 @@ class GroupAdminService:
         parsed_window = parse_summary_time_window(time_range)
         if parsed_window is not None:
             start_ts, end_ts, window_label = parsed_window
-            # 按时间段总结时默认允许拉到 max_cnt 上限，避免当天消息过多被截太短。
-            req_cnt = bounded_int(count or max_cnt, 20, max_cnt, max_cnt)
+            # 按时间段总结且未明确要求条数时传 0，向上翻页拉满整个时间段（不再被 summary_max_count 截断）。
+            req_cnt = bounded_int(count, 20, max_cnt, max_cnt) if int(count or 0) > 0 else 0
         else:
             start_ts, end_ts, window_label = 0, 0, ""
             req_cnt = bounded_int(count or default_cnt, 20, max_cnt, default_cnt)
+
+        # 利用缓存群成员表补齐发言人显示名，避免空白昵称直接暴露原始 QQ 号。
+        member_names: dict[str, str] = {}
+        try:
+            members = await self.fetch_group_members(bot, gid)
+            for m in members:
+                m_qq = normalize_qq(m.get("qq"))
+                m_disp = str(m.get("card") or m.get("nickname") or "").strip()
+                if m_qq and m_disp:
+                    member_names[m_qq] = m_disp
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
         entries, stats = await collect_group_history(
             bot,
@@ -1932,6 +1996,8 @@ class GroupAdminService:
             window_label=window_label,
             fallback_recent=list(self._recent_messages.get(gid, ())),
             known_names=self._known_names,
+            member_names=member_names,
+            owner_qq=owner_qq,
         )
         if len(entries) < 3:
             scope_note = f"在「{window_label}」时间段内" if window_label else "近期"
@@ -1943,7 +2009,9 @@ class GroupAdminService:
             )
 
         self._summary_cooldowns[gid] = now
-        transcript = build_summary_transcript(entries, max_chars=12000)
+        transcript = build_summary_transcript(
+            entries, max_chars=14000, balanced=bool(parsed_window)
+        )
         focus_clean = _sanitize_inline_text(focus, 80)
         focus_line = f"\n补充关注点：用户特别想了解「{focus_clean}」相关内容，请在话题里优先整理。" if focus_clean else ""
         output_mode = str(self.config.get("summary_output_mode", "card") or "card").strip().lower()
@@ -2078,7 +2146,7 @@ class GroupAdminService:
         mode_cn = {"card": "群聊日报长图", "api_image": "AI 配图和文字日报", "text": "文字版群聊日报"}.get(actual_mode, "群聊日报")
         topic_names = "、".join(t.get("name", "") for t in (summary_data.get("topics") or [])[:4] if t.get("name"))
         digest = (
-            f"已成功将最近 {stats['total_messages']} 条群聊记录（{stats['active_users']} 人参与）"
+            f"已成功将「{stats['time_range']}」内共 {stats['total_messages']} 条群聊记录（{stats['active_users']} 人参与）"
             f"整理并以「{mode_cn}」形式发到群里{downgrade_note}。"
             f"日报标题：《{summary_data['title']}》；"
             f"核心话题：{topic_names or '日常闲聊'}；"
@@ -2093,6 +2161,257 @@ class GroupAdminService:
             digest,
             fallback_comment,
             identity=identity,
+        )
+
+    async def execute_whole_ban(self, event, enable: bool = True) -> None:
+        """开启或解除 QQ 群全员禁言（高权限操作：仅限固定主人或本群群主）。"""
+        action_key = "whole_ban"
+        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
+            logger.warning("[Q群趣味插件] 拦截同轮重复调用全员禁言工具并结束循环")
+            if not event.get_extra(DELIVERED_REPLY_KEY):
+                fallback = (
+                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
+                    or "刚才已经处理过全员禁言开关啦。"
+                )
+                await deliver_action_reply(
+                    event,
+                    fallback,
+                    qq_face_enabled=bool(self.config.get("qq_face_enabled", True)),
+                    qq_face_max=bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2),
+                )
+            return None
+
+        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
+        owner_qq = self.config.get("owner_qq", "")
+        if not self.config.get("group_admin_enabled", True):
+            return await self._finish_admin(
+                event, action_key, "disabled",
+                "群管理功能当前已关闭，没有执行全员禁言操作。",
+                "群管理功能现在关着呢，暂时没法操作全员禁言哦。",
+            )
+        gid = normalize_qq(event.get_group_id())
+        if event.get_platform_name() != "aiocqhttp" or not admin_group_allowed(gid, self.config):
+            return await self._finish_admin(
+                event, action_key, "group_denied",
+                "当前 QQ 群不在群管理白名单中，没有执行全员禁言操作。",
+                "这个群目前没有开启群管理功能呢。",
+            )
+
+        identity = await resolve_verified_identity(event, owner_qq)
+        if not identity.verified or identity.scene != "group":
+            return await self._finish_admin(
+                event, action_key, "unverified",
+                "未能核实当前群消息发送者，没有执行全员禁言操作。",
+                "刚才没能核实这条群消息，先没动全员禁言哦。",
+                identity=identity,
+            )
+        # 全员禁言影响全群，仅限固定主人或本群群主，禁止普通管理员和普通成员操作。
+        if not (identity.is_owner or identity.group_role == "owner"):
+            return await self._finish_admin(
+                event, action_key, "permission_denied",
+                "当前发言者既不是固定主人也不是本群群主，无权开关全员禁言，因此拒绝执行。",
+                "开关全员禁言只能听主人或者群主的安排哦，其他人暂时操作不了呢。",
+                identity=identity,
+            )
+
+        bot = getattr(event, "bot", None)
+        if bot is None:
+            return await self._finish_admin(
+                event, action_key, "offline",
+                "QQ 连接暂时不在，未能执行全员禁言开关。",
+                "QQ 连接暂时没连上，这次没能操作全员禁言呢。",
+                identity=identity,
+            )
+
+        enable_flag = bool(enable)
+        op_name = "开启全员禁言" if enable_flag else "解除全员禁言"
+        try:
+            result = await asyncio.wait_for(
+                bot.call_action(
+                    action="set_group_whole_ban",
+                    group_id=int(gid),
+                    enable=enable_flag,
+                ),
+                timeout=5.0,
+            )
+            if isinstance(result, dict) and (
+                result.get("status") == "failed"
+                or (result.get("retcode") is not None and result.get("retcode") != 0)
+            ):
+                raise RuntimeError(extract_action_error_text(result) or "接口返回失败")
+            logger.info(
+                "[Q群趣味插件] 已%s：group=%s operator=%s",
+                op_name,
+                gid,
+                identity.sender_qq,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            detail = extract_action_error_text(error)
+            logger.warning("[Q群趣味插件] %s失败：group=%s err=%s", op_name, gid, detail or type(error).__name__)
+            return await self._finish_admin(
+                event, action_key, "failed",
+                f"尝试{op_name}时 QQ 接口返回失败（可能是机器人在本群不是管理员或群主）：{detail or '未知原因'}。",
+                f"没能成功{op_name}呢，检查下我在本群是不是有管理员权限吧。",
+                identity=identity,
+            )
+
+        if enable_flag:
+            return await self._finish_admin(
+                event, action_key, "success",
+                "已成功在本群开启全员禁言（仅管理员和群主可发言）。",
+                "好啦，已经帮大家把全员禁言打开了，先安静一下哦。",
+                identity=identity,
+            )
+        return await self._finish_admin(
+            event, action_key, "success",
+            "已成功解除本群的全员禁言，大家现在可以正常聊天了。",
+            "全员禁言已经解除啦，大家可以继续愉快聊天咯～",
+            identity=identity,
+        )
+
+    async def execute_poke_member(
+        self, event, target_qq: str = "", target_name: str = ""
+    ) -> None:
+        """在 QQ 群里主动戳一戳指定成员（支持免 @ 模糊找人、戳自己与防刷屏冷却）。"""
+        action_key = "poke"
+        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
+            logger.warning("[Q群趣味插件] 拦截同轮重复调用戳一戳工具并结束循环")
+            if not event.get_extra(DELIVERED_REPLY_KEY):
+                fallback = (
+                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
+                    or "刚才已经戳过啦～"
+                )
+                await deliver_action_reply(
+                    event,
+                    fallback,
+                    qq_face_enabled=bool(self.config.get("qq_face_enabled", True)),
+                    qq_face_max=bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2),
+                )
+            return None
+
+        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
+        owner_qq = self.config.get("owner_qq", "")
+        if not self.config.get("poke_interaction_enabled", True):
+            return await self._finish_admin(
+                event, action_key, "disabled",
+                "群聊戳一戳互动功能当前已关闭，没有执行戳一戳。",
+                "戳一戳功能现在关着呢，暂时没法戳人哦。",
+            )
+        gid = normalize_qq(event.get_group_id())
+        if event.get_platform_name() != "aiocqhttp" or not fun_group_allowed(gid, self.config):
+            return await self._finish_admin(
+                event, action_key, "group_denied",
+                "当前 QQ 群不在允许的互动白名单中，没有执行戳一戳。",
+                "这个群目前没有开戳一戳互动呢。",
+            )
+
+        identity = await resolve_verified_identity(event, owner_qq)
+        if not identity.verified or identity.scene != "group":
+            return await self._finish_admin(
+                event, action_key, "unverified",
+                "未能核实当前群消息，没有执行戳一戳。",
+                "刚才没认清这条消息，先没戳出去哦。",
+                identity=identity,
+            )
+
+        bot_id = normalize_qq(event.get_self_id())
+        raw_tqq = str(target_qq or "").strip()
+        raw_tname = str(target_name or "").strip()
+        target = ""
+        target_display = ""
+        if raw_tqq.lower() in {"self", "me", "我", "本人"} and not raw_tname:
+            target = identity.sender_qq
+            target_display = self._known_names.get(target) or "你"
+        else:
+            resolved = await self.resolve_target_member(
+                event,
+                requested_qq=raw_tqq,
+                requested_name=raw_tname,
+                strict_fuzzy=False,
+            )
+            if resolved.status == "ambiguous":
+                cand = "、".join(resolved.candidates)
+                return await self._finish_admin(
+                    event, action_key, "ambiguous_target",
+                    f"群里找到多位名字相近的成员（{cand}），怕戳错人没有执行；请自然询问要戳哪一位。",
+                    f"群里有好几位名字相近的群友（{cand}），怕戳错人，告诉我具体是哪位或者 @ 一下吧～",
+                    identity=identity,
+                )
+            if resolved.status == "resolved":
+                target = resolved.qq
+                target_display = resolved.display_name or target
+
+        if not target:
+            return await self._finish_admin(
+                event, action_key, "invalid_target",
+                "未能确认要戳哪位群友，因此没有执行戳一戳；请自然询问具体想戳谁。",
+                "没认出来你想让我戳谁呢，告诉我对方昵称或者 @ 一下吧～",
+                identity=identity,
+            )
+        if target == bot_id:
+            return await self._finish_admin(
+                event, action_key, "protected_target",
+                "对方要求戳机器人自己，机器人不能戳自己，请俏皮地回应一下。",
+                "我自己可戳不到自己呀，想戳我的话你亲自来戳嘛～",
+                identity=identity,
+            )
+
+        # 防刷屏冷却（固定主人主动指挥不受限制）。
+        cooldown = bounded_int(self.config.get("poke_cooldown_seconds", 15), 3, 300, 15)
+        now = time.monotonic()
+        ckey = (gid, identity.sender_qq)
+        last_ts = self._poke_cooldowns.get(ckey, 0.0)
+        if not identity.is_owner and now - last_ts < cooldown:
+            remain = max(1, int(cooldown - (now - last_ts)))
+            return await self._finish_admin(
+                event, action_key, "cooldown",
+                f"距离上次戳一戳还在冷却期（剩余约 {remain} 秒），本次未重复戳人防刷屏。",
+                f"手酸啦，等个 {remain} 秒再接着戳吧～",
+                identity=identity,
+            )
+        self._poke_cooldowns[ckey] = now
+        if len(self._poke_cooldowns) > 2048:
+            self._poke_cooldowns = {k: v for k, v in self._poke_cooldowns.items() if now - v < 600}
+
+        bot = getattr(event, "bot", None)
+        if bot is None:
+            return await self._finish_admin(
+                event, action_key, "offline",
+                "QQ 连接暂时不在，未能执行戳一戳。",
+                "QQ 暂时没连上，这次没戳出去呢。",
+                identity=identity,
+            )
+
+        try:
+            await _send_group_poke(bot, gid, target)
+            logger.info(
+                "[Q群趣味插件] 已主动戳一戳：group=%s target=%s operator=%s",
+                gid,
+                target,
+                identity.sender_qq,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            detail = extract_action_error_text(error)
+            logger.warning("[Q群趣味插件] 主动戳一戳失败：group=%s target=%s err=%s", gid, target, detail or type(error).__name__)
+            return await self._finish_admin(
+                event, action_key, "failed",
+                f"尝试戳一戳 {target_display} 时接口失败：{detail or '未知原因'}。",
+                f"哎呀，刚才没戳到 {target_display} 呢，可能是 QQ 暂时限频啦。",
+                identity=identity,
+            )
+
+        if target == identity.sender_qq:
+            summary = "已成功在群里戳了一下当前发言者本人，请顺手俏皮回应一句。"
+            fallback = "好啦好啦，已经轻轻戳你一下咯～"
+        else:
+            summary = f"已成功在群里替发言者戳了一下群友「{target_display}」，请顺手自然调侃或回应一句。"
+            fallback = f"已经帮你在群里戳了一下 {target_display} 啦～"
+        return await self._finish_admin(
+            event, action_key, "success", summary, fallback, identity=identity
         )
 
     def find_recent_message(self, group_id: str, message_id: str) -> RecentGroupMessage | None:
@@ -2874,7 +3193,7 @@ class GroupAdminService:
         return None
 
     async def handle_group_notice_or_request(self, event) -> bool:
-        """统一处理 OneBot 加群申请自动审核与主动退群固定通知。"""
+        """统一处理 OneBot 加群申请自动审核、退群通知与群聊戳一戳互动。"""
         raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
         if not isinstance(raw, dict):
             return False
@@ -2882,8 +3201,146 @@ class GroupAdminService:
         if post_type == "request":
             return await self._handle_join_request(event, raw)
         if post_type == "notice":
+            if raw.get("notice_type") == "notify" and raw.get("sub_type") == "poke":
+                return await self._handle_poke_notice(event, raw)
             return await self._handle_leave_notice(event, raw)
         return False
+
+    async def _handle_poke_notice(self, event, raw: dict) -> bool:
+        """收到群聊戳一戳通知时，按开关、冷却和概率自动戳回去并用当前人设回一句俏皮话。"""
+        gid = normalize_qq(raw.get("group_id") or event.get_group_id())
+        poker_qq = normalize_qq(raw.get("user_id"))
+        target_qq = normalize_qq(raw.get("target_id"))
+        bot_id = normalize_qq(raw.get("self_id") or event.get_self_id())
+        if not gid or not poker_qq or not bot_id:
+            return True
+        # 只响应“别人戳了机器人自己”，忽略群友互戳及机器人自己发出的回显，避免死循环。
+        if target_qq != bot_id or poker_qq == bot_id:
+            return True
+
+        # 阻止空文本戳一戳通知再进入 AstrBot 默认聊天管线。
+        if callable(getattr(event, "should_call_llm", None)):
+            event.should_call_llm(False)
+        if callable(getattr(event, "stop_event", None)):
+            event.stop_event()
+
+        if not self.config.get("poke_interaction_enabled", True):
+            return True
+        if not fun_group_allowed(gid, self.config):
+            return True
+
+        owner_qq = normalize_qq(self.config.get("owner_qq", ""))
+        is_owner = bool(owner_qq and poker_qq == owner_qq)
+        cooldown = bounded_int(self.config.get("poke_cooldown_seconds", 15), 3, 300, 15)
+        # 固定主人保留极短 2 秒防双击去重，普通群友按配置的完整冷却防刷屏。
+        effective_cd = 2 if is_owner else cooldown
+        now = time.monotonic()
+        ckey = (gid, poker_qq)
+        if now - self._poke_cooldowns.get(ckey, 0.0) < effective_cd:
+            return True
+        self._poke_cooldowns[ckey] = now
+        if len(self._poke_cooldowns) > 2048:
+            self._poke_cooldowns = {k: v for k, v in self._poke_cooldowns.items() if now - v < 600}
+
+        bot = getattr(event, "bot", None)
+        poke_back_prob = bounded_int(self.config.get("poke_back_probability", 70), 0, 100, 70)
+        poke_reply_prob = bounded_int(self.config.get("poke_reply_probability", 80), 0, 100, 80)
+
+        poked_back = False
+        if bot is not None and poke_back_prob > 0 and (
+            poke_back_prob >= 100 or random.random() * 100 < poke_back_prob
+        ):
+            try:
+                await _send_group_poke(bot, gid, poker_qq)
+                poked_back = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.warning("[Q群趣味插件] 被戳回戳失败：group=%s user=%s err=%s", gid, poker_qq, type(error).__name__)
+
+        replied = False
+        if poke_reply_prob > 0 and (
+            poke_reply_prob >= 100 or random.random() * 100 < poke_reply_prob
+        ):
+            # 查询戳人者的真实昵称与群角色，让回复贴合对方身份（主人/群主/管理/群友）。
+            role = "unknown"
+            poker_name = self._known_names.get(poker_qq) or ""
+            if bot is not None:
+                try:
+                    info = await asyncio.wait_for(
+                        bot.call_action(
+                            action="get_group_member_info",
+                            group_id=int(gid),
+                            user_id=int(poker_qq),
+                            no_cache=False,
+                        ),
+                        timeout=1.5,
+                    )
+                    if isinstance(info, dict):
+                        r_val = str(info.get("role") or "").strip().lower()
+                        if r_val in ("owner", "admin", "member"):
+                            role = r_val
+                        cand_name = str(info.get("card") or info.get("nickname") or "").strip()
+                        if cand_name:
+                            poker_name = cand_name
+                            self._known_names[poker_qq] = cand_name
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+            poker_label = poker_name or f"QQ {poker_qq}"
+            poker_identity = Identity(
+                verified=True,
+                scene="group",
+                sender_qq=poker_qq,
+                group_qq=gid,
+                is_owner=is_owner,
+                group_role=role,
+            )
+            back_desc = "你已经顺手戳回去了" if poked_back else "你这次没有戳回去"
+            action_summary = (
+                f"群友「{poker_label}」刚刚在群里戳了你一下（戳一戳互动），{back_desc}。"
+                "请用当前人设自然俏皮地回应 1 句短话，简短有趣即可，不要像机器人报日志。"
+            )
+            fallback = (
+                f"嘿嘿，干嘛戳我呀～我也戳回去！"
+                if poked_back
+                else "哎呀，谁在偷偷戳我呀～"
+            )
+            face_on = bool(self.config.get("qq_face_enabled", True))
+            face_max = bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
+            reply = await compose_natural_action_reply(
+                self.context,
+                event,
+                action_summary=action_summary,
+                fallback=fallback,
+                identity=poker_identity,
+                owner_qq=owner_qq,
+                recent_context=self.format_recent_messages(gid),
+                known_names=self._known_names,
+                timeout_seconds=bounded_int(
+                    self.config.get("active_reply_timeout_seconds", 20), 5, 60, 20
+                ),
+                qq_face_enabled=face_on,
+                qq_face_max=face_max,
+            )
+            await deliver_action_reply(
+                event, reply, qq_face_enabled=face_on, qq_face_max=face_max
+            )
+            replied = True
+
+        event.set_extra(
+            "_qqfun_poke_notice_result",
+            {"from": poker_qq, "poked_back": poked_back, "replied": replied},
+        )
+        logger.info(
+            "[Q群趣味插件] 收到群戳一戳：group=%s from=%s poked_back=%s replied=%s",
+            gid,
+            poker_qq,
+            poked_back,
+            replied,
+        )
+        return True
 
     async def _handle_join_request(self, event, raw: dict) -> bool:
         """按规则自动审核加群申请。"""

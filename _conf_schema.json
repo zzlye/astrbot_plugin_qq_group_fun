@@ -338,5 +338,29 @@
     "type": "string",
     "default": "1024x1024",
     "hint": "仅标准生图接口生效，例如 1024x1024、1024x1536。"
+  },
+  "poke_interaction_enabled": {
+    "description": "启用群聊戳一戳双向互动",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，有人在群里戳机器人时会按下方概率自动戳回去并按当前人设回一句俏皮话；也可直接说“帮我戳一下某某”免 @ 去戳指定群友（受群白名单与防刷屏冷却保护）。"
+  },
+  "poke_back_probability": {
+    "description": "被戳时自动戳回去的概率（0-100）",
+    "type": "int",
+    "default": 70,
+    "hint": "收到群友戳一戳后，顺手戳回去的触发概率；100 表示每次必戳回去，0 表示只回复不回戳。"
+  },
+  "poke_reply_probability": {
+    "description": "被戳时俏皮回复的概率（0-100）",
+    "type": "int",
+    "default": 80,
+    "hint": "收到群友戳一戳后，按当前人设回一句俏皮话的概率；100 表示每次必回复，0 表示静默不说话（仅按回戳概率戳回去）。"
+  },
+  "poke_cooldown_seconds": {
+    "description": "戳一戳防刷屏冷却秒数",
+    "type": "int",
+    "default": 15,
+    "hint": "同一群同一用户两次戳一戳互动的最小间隔秒数（范围 3 到 300，默认 15 秒）；固定主人主动让机器人戳人不受此冷却限制。"
   }
 }

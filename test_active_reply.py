@@ -106,8 +106,8 @@ class ActiveReplyTests(unittest.IsolatedAsyncioTestCase):
         await plugin_empty.judge_active_reply(event2)
         provider_empty.text_chat.assert_not_awaited()
 
-    async def test_judgment_receives_platform_wake_fact_and_recent_group_context(self):
-        plugin, provider = make_plugin(probability=0)
+    async def test_judgment_receives_alias_hint_and_recent_group_context(self):
+        plugin, provider = make_plugin(probability=0, aliases=["小助手"])
         plugin._group_chat_context = SimpleNamespace(
             raw_records={
                 "qq:group:987654321": [
@@ -116,15 +116,34 @@ class ActiveReplyTests(unittest.IsolatedAsyncioTestCase):
                 ]
             }
         )
-        event = FakeEvent("给这个群友点个赞", wake=True)
+        # 未直接 @ 但在句中提到称呼时，携带近期上下文交给裁判模型判断。
+        event = FakeEvent("小助手给这个群友点个赞", wake=False)
 
         await plugin.judge_active_reply(event)
 
         provider.text_chat.assert_awaited_once()
         prompt = provider.text_chat.await_args.kwargs["prompt"]
-        self.assertIn("平台确认本条直接 @ 了机器人", prompt)
+        self.assertIn("提到了机器人称呼", prompt)
         self.assertIn("这边刚在聊新开的游戏群", prompt)
-        self.assertIn("给这个群友点个赞", prompt)
+        self.assertIn("小助手给这个群友点个赞", prompt)
+        self.assertTrue(event.is_at_or_wake_command)
+
+    async def test_direct_platform_at_always_passes_through_without_judge_veto(self):
+        # 平台明确 @ 机器人且有实质内容时，绝不再交给裁判模型一票否决（彻底杜绝 @ 漏回）。
+        plugin, provider = make_plugin(probability=0)
+        provider.text_chat.return_value = SimpleNamespace(completion_text="跳过")
+        event = FakeEvent("那行情价是如何的？哪些厂商提供GPU租赁", wake=True)
+
+        await plugin.judge_active_reply(event)
+
+        provider.text_chat.assert_not_awaited()
+        self.assertFalse(event.call_llm)
+        self.assertTrue(event.get_extra(JUDGE_REPLY_KEY))
+
+        # 纯空 @ 无文本无媒体时仍不触发空聊天请求。
+        empty_at = FakeEvent("", wake=True)
+        await plugin.judge_active_reply(empty_at)
+        self.assertTrue(empty_at.call_llm)
 
     async def test_reply_prompt_asks_for_natural_group_chat_not_tool_jargon(self):
         plugin, _ = make_plugin()
@@ -156,13 +175,13 @@ class ActiveReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event.get_extra(JUDGE_REPLY_KEY))
         self.assertTrue(event.is_at_or_wake_command)
 
-    async def test_wakeup_always_judges_even_when_probability_is_zero(self):
-        plugin, provider = make_plugin(probability=0)
+    async def test_alias_hit_judges_even_when_probability_is_zero_and_can_skip(self):
+        plugin, provider = make_plugin(probability=0, aliases=["小助手"])
         provider.text_chat.return_value = SimpleNamespace(completion_text="跳过")
-        event = FakeEvent("小助手", wake=True)
+        event = FakeEvent("旁人顺口提起小助手而已", wake=False)
         await plugin.judge_active_reply(event)
         provider.text_chat.assert_awaited_once()
-        self.assertTrue(event.call_llm)
+        self.assertFalse(event.is_at_or_wake_command)
         self.assertFalse(event.get_extra(JUDGE_REPLY_KEY))
 
     async def test_judge_call_has_no_history_or_tools_and_runs_only_once(self):

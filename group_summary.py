@@ -383,6 +383,14 @@ def _extract_history_message_text(msg: dict, known_names: dict[str, str]) -> str
     return text[:180]
 
 
+def _safe_int(value, default: int = 0) -> int:
+    """安全解析整数（兼容负数短 ID 与字符串数字）。"""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
 async def collect_group_history(
     bot,
     group_id: str,
@@ -394,39 +402,51 @@ async def collect_group_history(
     window_label: str = "",
     fallback_recent: list | None = None,
     known_names: dict[str, str] | None = None,
+    member_names: dict[str, str] | None = None,
+    owner_qq: str = "",
 ) -> tuple[list[dict], dict]:
-    """拉取近期群聊历史并做本地统计（支持按条数或按时间段分页拉取，失败时回退本地缓存）。"""
+    """拉取近期或指定时间段的群聊历史并做本地统计（兼容 NapCat 短 ID 翻页与自适应方向）。"""
     gid = normalize_qq(group_id)
     names = known_names if known_names is not None else {}
+    members_map = member_names if isinstance(member_names, dict) else {}
+    owner_norm = normalize_qq(owner_qq)
     has_window = bool(start_ts > 0 and end_ts >= start_ts)
-    target_count = _bounded_int(count, 10, 500, 100)
-    max_pages = 8 if has_window else 3
+    # 指定时间段且未显式限定条数（count <= 0）时，拉满整个时间段（安全上限 2000 条 / 25 页）。
+    full_window_mode = has_window and int(count or 0) <= 0
+    target_count = 2000 if full_window_mode else _bounded_int(count, 10, 500, 100)
+    max_pages = 25 if full_window_mode else (10 if has_window else 4)
     raw_messages: list[dict] = []
     seen_ids: set[str] = set()
 
     if bot is not None and gid:
-        seq = 0
+        cursor = 0
+        # NapCat 的 get_group_msg_history 底层调用 getMsgsIncludeSelf(..., reverseOrder)，
+        # 默认 False 为向更早消息翻页；若遇方向相反的其他 OneBot 实现会自动反转一次兜底。
+        reverse_order = False
+        tried_flip = False
+        prev_oldest_time: int | None = None
+        reached_cap = False
+
         for _ in range(max_pages):
-            if not has_window and len(raw_messages) >= target_count:
+            if len(raw_messages) >= target_count:
+                reached_cap = True
                 break
-            if has_window and len(raw_messages) >= max(target_count, 400):
-                break
-            batch_size = 120 if has_window else min(target_count - len(raw_messages) + 10, 150)
+            batch_size = 100 if has_window else min(target_count - len(raw_messages) + 15, 120)
             try:
                 resp = await asyncio.wait_for(
                     bot.call_action(
                         action="get_group_msg_history",
                         group_id=int(gid),
-                        message_seq=seq,
+                        message_seq=cursor,
                         count=batch_size,
-                        reverseOrder=True,
+                        reverseOrder=reverse_order,
                     ),
-                    timeout=5.0,
+                    timeout=6.0,
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                logger.debug("[Q群趣味插件] 拉取群聊历史失败：%s", type(error).__name__)
+                logger.warning("[Q群趣味插件] 拉取群聊历史分页失败（cursor=%s）：%s", cursor, type(error).__name__)
                 break
 
             batch = resp.get("messages", []) if isinstance(resp, dict) else (resp if isinstance(resp, list) else [])
@@ -434,66 +454,113 @@ async def collect_group_history(
                 break
 
             added_this_page = 0
-            oldest_seq = None
-            oldest_time = None
-            for msg in batch:
+            oldest_msg: dict | None = None
+            oldest_key: tuple[int, int, int] | None = None
+            page_oldest_time: int | None = None
+            for idx_in_batch, msg in enumerate(batch):
                 if not isinstance(msg, dict):
                     continue
-                mid = str(msg.get("message_id") or "")
-                mseq = msg.get("message_seq") or msg.get("message_id")
-                try:
-                    mseq_int = int(mseq)
-                    if oldest_seq is None or mseq_int < oldest_seq:
-                        oldest_seq = mseq_int
-                except (TypeError, ValueError):
-                    pass
-                try:
-                    mts = int(msg.get("time") or 0)
-                    if mts > 0 and (oldest_time is None or mts < oldest_time):
-                        oldest_time = mts
-                except (TypeError, ValueError):
-                    pass
+                mts = _safe_int(msg.get("time"), 0)
+                rseq = _safe_int(msg.get("real_seq"), 0)
+                if mts > 0 and (page_oldest_time is None or mts < page_oldest_time):
+                    page_oldest_time = mts
+                # 按真实时间戳（其次 real_seq、批次顺序）找本页最早消息，绝不拿哈希短 ID 做 min 比较。
+                order_key = (mts if mts > 0 else 10**18, rseq, idx_in_batch)
+                if oldest_key is None or order_key < oldest_key:
+                    oldest_key = order_key
+                    oldest_msg = msg
+
+                mid = str(msg.get("message_id") or msg.get("message_seq") or "").strip()
                 if mid and mid in seen_ids:
                     continue
                 if mid:
                     seen_ids.add(mid)
                 raw_messages.append(msg)
                 added_this_page += 1
-            if added_this_page == 0 or oldest_seq is None or oldest_seq == seq or len(batch) < 15:
+
+            # 若第 2 页起未能往更早时间推进，自动反转一次 reverseOrder 兼容不同 OneBot 后端。
+            if (
+                cursor != 0
+                and not tried_flip
+                and (
+                    added_this_page == 0
+                    or (
+                        prev_oldest_time is not None
+                        and page_oldest_time is not None
+                        and page_oldest_time >= prev_oldest_time
+                    )
+                )
+            ):
+                tried_flip = True
+                reverse_order = not reverse_order
+                continue
+
+            if added_this_page == 0 or oldest_msg is None:
                 break
-            # 按时间段拉取时，翻到早于起始时间就立刻停止分页。
-            if has_window and oldest_time is not None and oldest_time < start_ts:
+
+            # 优先使用 OneBot 短消息 message_id（NapCat 通过 getMsgIdAndPeerByShortId 反查 NTQQ MsgId）。
+            next_cursor_raw = oldest_msg.get("message_id")
+            if next_cursor_raw is None or str(next_cursor_raw).strip() == "":
+                next_cursor_raw = oldest_msg.get("message_seq")
+            next_cursor = _safe_int(next_cursor_raw, 0)
+
+            # 按时间段拉取时，只要已经翻到早于起始时间就立刻停止分页。
+            if has_window and page_oldest_time is not None and page_oldest_time < start_ts:
                 break
-            seq = oldest_seq
+            if next_cursor == 0 or next_cursor == cursor:
+                break
+            # 批次明显不足（例如已翻到群历史最顶端）则停止；注意 NapCat 锚点包含自身，100 条可能返 15~100 条。
+            if len(batch) < 5:
+                break
+
+            if page_oldest_time is not None:
+                prev_oldest_time = (
+                    page_oldest_time
+                    if prev_oldest_time is None
+                    else min(prev_oldest_time, page_oldest_time)
+                )
+            cursor = next_cursor
+    else:
+        reached_cap = False
 
     entries: list[dict] = []
     if raw_messages:
         # 按时间正序整理，剔除机器人自身发言、空消息及时间窗口外消息。
-        raw_messages.sort(key=lambda m: (int(m.get("time") or 0), int(m.get("message_id") or 0) if str(m.get("message_id") or "").isdigit() else 0))
+        raw_messages.sort(
+            key=lambda m: (
+                _safe_int(m.get("time"), 0),
+                _safe_int(m.get("real_seq"), 0),
+                _safe_int(m.get("message_id"), 0),
+            )
+        )
         filtered_raw = []
         for msg in raw_messages:
-            try:
-                ts = int(msg.get("time") or 0)
-            except (TypeError, ValueError):
-                ts = 0
+            ts = _safe_int(msg.get("time"), 0)
             if has_window and ts > 0 and (ts < start_ts or ts > end_ts):
                 continue
             filtered_raw.append(msg)
-        for msg in filtered_raw[-target_count:]:
+        selected_raw = filtered_raw if full_window_mode else filtered_raw[-target_count:]
+        for msg in selected_raw:
             sender = msg.get("sender") if isinstance(msg.get("sender"), dict) else {}
             uid = normalize_qq(sender.get("user_id") or msg.get("user_id"))
             if not uid or (bot_id and uid == bot_id):
                 continue
-            disp = str(sender.get("card") or sender.get("nickname") or names.get(uid) or uid).strip()
+            raw_card = str(sender.get("card") or "").strip()
+            raw_nick = str(sender.get("nickname") or "").strip()
+            mem_name = str(members_map.get(uid) or "").strip()
+            cached_name = str(names.get(uid) or "").strip()
+            if cached_name == uid:
+                cached_name = ""
+            disp = raw_card or raw_nick or mem_name or cached_name
+            if not disp:
+                disp = "群主" if (owner_norm and uid == owner_norm) else uid
             disp = re.sub(r"[\r\n\t]+", " ", disp)[:24] or uid
-            names[uid] = disp
+            if disp != uid:
+                names[uid] = disp
             text = _extract_history_message_text(msg, names)
             if not text:
                 continue
-            try:
-                ts = int(msg.get("time") or 0)
-            except (TypeError, ValueError):
-                ts = 0
+            ts = _safe_int(msg.get("time"), 0)
             tstr = datetime.fromtimestamp(ts).strftime("%H:%M") if ts > 0 else ""
             entries.append({"sender_qq": uid, "sender_name": disp, "text": text, "time": ts, "time_str": tstr})
     elif fallback_recent and not has_window:
@@ -532,16 +599,52 @@ async def collect_group_history(
         "active_users": len(counter),
         "top_speakers": counter.most_common(3),
         "time_range": time_range,
+        "truncated_by_cap": bool(reached_cap and full_window_mode),
     }
     return entries, stats
 
 
-def build_summary_transcript(entries: list[dict], max_chars: int = 12000) -> str:
-    """把群聊消息拼成紧凑对话文本，超长时优先保留最新的消息。"""
+def build_summary_transcript(
+    entries: list[dict], max_chars: int = 14000, *, balanced: bool = False
+) -> str:
+    """把群聊消息拼成紧凑对话文本；按时间段总结超长时均匀抽样覆盖全时段，按条数总结优先保留最新。"""
     lines = []
     for e in entries:
         prefix = f"[{e['time_str']}] " if e.get("time_str") else ""
         lines.append(f"{prefix}{e['sender_name']}: {e['text']}")
+
+    full_text = "\n".join(lines)
+    if len(full_text) <= max_chars or not lines:
+        return full_text
+
+    if balanced and len(lines) > 20:
+        # 全时段均匀抽样：首尾对齐（覆盖最早到最晚消息），确保凌晨/上午/下午/晚上话题都被看到。
+        n = len(lines)
+        avg_len = max(12.0, (len(full_text) + n) / n)
+        budget = max(400, max_chars - 140)
+        target_lines = max(20, min(n, int(budget / avg_len)))
+        indices = []
+        used_idx: set[int] = set()
+        for i in range(target_lines):
+            idx = round(i * (n - 1) / max(1, target_lines - 1))
+            if idx not in used_idx:
+                used_idx.add(idx)
+                indices.append(idx)
+        # 严格控制在字符预算内，并确保最后一条（最新消息）尽量保留。
+        sampled = []
+        total = 0
+        for idx in indices:
+            line = lines[idx]
+            if total + len(line) + 1 > budget and sampled:
+                # 若超预算，替换最后一条为真正最晚消息以保持首尾完整
+                if idx == n - 1 and sampled:
+                    sampled[-1] = line
+                continue
+            sampled.append(line)
+            total += len(line) + 1
+        header = f"（本时段共 {n} 条有效消息，以下按时间均匀抽样 {len(sampled)} 条以覆盖全时段）"
+        return header + "\n" + "\n".join(sampled)
+
     selected = []
     total = 0
     for line in reversed(lines):

@@ -471,6 +471,88 @@ class GroupSummaryFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("第 2/2 页", res_p2)
         self.assertIn("群友_25", res_p2)
 
+    async def test_napcat_hash_id_multipage_full_day_pagination_and_even_sampling(self):
+        """验证兼容 NapCat 哈希短 ID 与 reverseOrder=False 向上翻页，完整覆盖一整天并均匀抽样。"""
+        from datetime import datetime
+        from .group_summary import build_summary_transcript, collect_group_history
+
+        day_start = int(datetime(2026, 12, 26, 0, 0, 0).timestamp())
+        now_ts = int(datetime(2026, 12, 26, 21, 30, 0).timestamp())
+
+        # 构造昨天 40 条 + 今天横跨 00:05 ~ 21:20 的 360 条消息，故意使用非单调哈希短 ID（含负数）
+        all_msgs = []
+        for idx in range(40):
+            ts = day_start - (40 - idx) * 600
+            hid = ((idx * 2654435761) & 0xFFFFFFFF) - 0x80000000
+            all_msgs.append({
+                "message_id": hid,
+                "message_seq": hid,
+                "real_seq": 1000 + idx,
+                "time": ts,
+                "sender": {"user_id": 100000055, "nickname": "昨晚群友", "card": ""},
+                "message": [{"type": "text", "data": {"text": f"昨晚旧消息_{idx}"}}],
+            })
+        for idx in range(360):
+            # 均匀分布于今天 00:05 ~ 21:20（跨凌晨、中午与晚上）
+            ts = day_start + 300 + int(idx * (21.2 * 3600) / 360)
+            hid = (((idx + 999) * 2654435761) & 0xFFFFFFFF) - 0x80000000
+            uid = 100000001 if idx % 3 == 0 else (100000022 if idx % 3 == 1 else 100000033)
+            # 模拟群主在群里使用纯空白昵称
+            nick = "   " if uid == 100000001 else f"群友_{uid}"
+            all_msgs.append({
+                "message_id": hid,
+                "message_seq": hid,
+                "real_seq": 2000 + idx,
+                "time": ts,
+                "sender": {"user_id": uid, "nickname": nick, "card": ""},
+                "message": [{"type": "text", "data": {"text": f"今天第{idx}条话题讨论内容填充测试"}}],
+            })
+
+        id_to_pos = {m["message_id"]: i for i, m in enumerate(all_msgs)}
+
+        async def napcat_history(action, **kw):
+            self.assertEqual(action, "get_group_msg_history")
+            cnt = int(kw.get("count", 100))
+            seq = int(kw.get("message_seq", 0))
+            rev = bool(kw.get("reverseOrder", False))
+            if seq == 0:
+                return {"messages": all_msgs[-cnt:]}
+            pos = id_to_pos.get(seq)
+            if pos is None:
+                raise RuntimeError(f"消息{seq}不存在")
+            if not rev:
+                # NapCat 真实行为：reverseOrder=False 往更早翻页且包含锚点本身
+                start = max(0, pos - cnt + 1)
+                return {"messages": all_msgs[start : pos + 1]}
+            # reverseOrder=True 往更新翻页
+            return {"messages": all_msgs[pos : pos + cnt]}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=napcat_history))
+        entries, stats = await collect_group_history(
+            bot,
+            GROUP,
+            bot_id="999999999",
+            count=0,
+            start_ts=day_start,
+            end_ts=now_ts,
+            window_label="今天",
+            owner_qq="100000001",
+        )
+        # 必须完整拉回今天全部 360 条（不被 250 截断，也不漏掉 00 点消息），且排除昨天消息
+        self.assertEqual(stats["total_messages"], 360)
+        self.assertIn("00:05", stats["time_range"])
+        self.assertIn("21:", stats["time_range"])
+        self.assertNotIn("昨晚旧消息_0", " ".join(e["text"] for e in entries))
+        # 群主空白昵称自动显示为「群主」而不是原始 QQ 号
+        self.assertEqual(stats["top_speakers"][0][0], "群主")
+
+        # 均匀抽样覆盖全天（00点、中午与21点均保留）
+        balanced_text = build_summary_transcript(entries, max_chars=2600, balanced=True)
+        self.assertIn("均匀抽样", balanced_text)
+        self.assertIn("[00:", balanced_text)
+        self.assertIn("[12:", balanced_text)
+        self.assertIn("[21:", balanced_text)
+
 
 if __name__ == "__main__":
     unittest.main()

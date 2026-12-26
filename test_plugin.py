@@ -50,6 +50,10 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema['summary_output_mode']['default'], 'card')
         self.assertEqual(schema['summary_image_api_url']['default'], '')
         self.assertEqual(schema['summary_image_api_key']['default'], '')
+        self.assertTrue(schema['poke_interaction_enabled']['default'])
+        self.assertEqual(schema['poke_back_probability']['default'], 70)
+        self.assertEqual(schema['poke_reply_probability']['default'], 80)
+        self.assertEqual(schema['poke_cooldown_seconds']['default'], 15)
 
     async def test_request_contents_and_event_unchanged(self):
         event = make_event(OWNER)
