@@ -1018,6 +1018,111 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         await plugin.monitor_group_admin_events(other_poke)
         bot.call_action.assert_not_awaited()
 
+    async def test_patrol_image_snapshot_survives_temp_file_deletion_and_blocks_dead_paths(self):
+        """验证巡检图片在消息到达时立即快照，即使临时文件被清理插件删除也能正常送审；失效死路径绝不传入模型。"""
+        import os
+        import tempfile
+        from PIL import Image as PILImage
+        from .group_admin import _resolve_patrol_image_path
+
+        # 1. 创建真实临时 PNG 文件，模拟 AstrBot preprocess_stage 落盘后的本地路径
+        fd, tmp_png = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            PILImage.new("RGB", (64, 64), (240, 120, 60)).save(tmp_png, format="PNG")
+            judge = SimpleNamespace(
+                text_chat=AsyncMock(return_value=SimpleNamespace(completion_text='{"action_needed": false, "targets": []}'))
+            )
+            ctx = SimpleNamespace(
+                get_provider_by_id=lambda pid: judge if pid == "judge-model" else None,
+                get_using_provider_async=AsyncMock(return_value=None),
+                persona_mgr=None,
+            )
+            bot = SimpleNamespace(call_action=AsyncMock(return_value={"group_name": "测试交流群"}))
+            plugin = make_plugin({"ad_patrol_enabled": True, "ad_patrol_group_whitelist": [GROUP]}, context=ctx)
+            img_comp = Image(file=tmp_png, url=tmp_png, path=tmp_png)
+            ev = make_group_event([img_comp], sender=TARGET, role="member", msg_id="9801", bot=bot)
+            rec = plugin.group_admin.record_group_message(ev)
+        finally:
+            # 模拟 native_video 钩子在消息管道结束后立刻删除临时图片文件
+            if os.path.exists(tmp_png):
+                os.remove(tmp_png)
+
+        self.assertFalse(os.path.exists(tmp_png))
+        await plugin.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot, urgent=True)
+        judge.text_chat.assert_awaited_once()
+        sent_imgs = judge.text_chat.await_args.kwargs.get("image_urls") or []
+        self.assertEqual(len(sent_imgs), 1)
+        self.assertTrue(sent_imgs[0].startswith("data:image/"))
+        self.assertIn("[附带图片: 图1]", judge.text_chat.await_args.kwargs["prompt"])
+        # 审核完毕后立刻释放内存图片快照
+        self.assertEqual(rec.image_items, [])
+
+        # 2. 已失效死路径且 convert_to_file_path 抛错时，绝不传死路径，并在提示词禁止模型盲猜
+        dead_img = Image(file="/tmp/does_not_exist_999999.jpg", url="/tmp/does_not_exist_999999.jpg")
+        with patch.object(Image, "convert_to_file_path", AsyncMock(side_effect=FileNotFoundError("deleted"))):
+            resolved_dead = await _resolve_patrol_image_path(dead_img)
+        self.assertEqual(resolved_dead, "")
+
+        judge.text_chat.reset_mock()
+        ev_dead = make_group_event([dead_img], sender=TARGET, role="member", msg_id="9802", bot=bot)
+        plugin.group_admin.record_group_message(ev_dead)
+        with patch.object(Image, "convert_to_file_path", AsyncMock(side_effect=FileNotFoundError("deleted"))):
+            await plugin.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot, urgent=True)
+        self.assertNotIn("image_urls", judge.text_chat.await_args.kwargs)
+        self.assertIn("图片未成功加载，禁止凭猜测判广告", judge.text_chat.await_args.kwargs["prompt"])
+
+    async def test_per_group_scoped_allowed_sites_and_custom_rules_never_leak_across_groups(self):
+        """验证分群专属白名单网站与专属规则严格按群号隔离，绝不串到其他群。"""
+        from .group_admin import parse_group_scoped_custom_rules, parse_group_scoped_sites
+
+        other_group = "200000002"
+        cfg = {
+            "ad_patrol_enabled": True,
+            "ad_patrol_group_whitelist": [GROUP, other_group],
+            "ad_patrol_allowed_sites": ["global-site.com"],
+            "ad_patrol_group_allowed_sites": [f"{GROUP}: https://demo-site.xyz, demo.cc, 演示站"],
+            "ad_patrol_custom_rules": "通用规则",
+            "ad_patrol_group_custom_rules": [f"{GROUP}: 讨论演示站相关不算广告"],
+        }
+
+        sites_g1 = parse_group_scoped_sites(GROUP, cfg)
+        sites_g2 = parse_group_scoped_sites(other_group, cfg)
+        self.assertIn("https://demo-site.xyz", sites_g1)
+        self.assertIn("demo.cc", sites_g1)
+        self.assertIn("演示站", sites_g1)
+        self.assertEqual(detect_external_urls("推荐 https://demo-site.xyz 和 demo.cc", sites_g1), [])
+
+        # 其他群不得继承 GROUP 的专属站点和规则
+        self.assertNotIn("demo.cc", sites_g2)
+        self.assertNotIn("https://demo-site.xyz", sites_g2)
+        self.assertEqual(detect_external_urls("推荐 demo-site.xyz 和 demo.cc", sites_g2), ["demo-site.xyz", "demo.cc"])
+
+        rules_g1 = parse_group_scoped_custom_rules(GROUP, cfg)
+        rules_g2 = parse_group_scoped_custom_rules(other_group, cfg)
+        self.assertIn("讨论演示站相关不算广告", rules_g1)
+        self.assertNotIn("讨论演示站相关不算广告", rules_g2)
+        self.assertIn("通用规则", rules_g2)
+
+        # 验证巡检提示词注入群名与对应群专属规则
+        judge = SimpleNamespace(
+            text_chat=AsyncMock(return_value=SimpleNamespace(completion_text='{"action_needed": false, "targets": []}'))
+        )
+        ctx = SimpleNamespace(
+            get_provider_by_id=lambda pid: judge if pid == "judge-model" else None,
+            get_using_provider_async=AsyncMock(return_value=None),
+            persona_mgr=None,
+        )
+        bot = SimpleNamespace(call_action=AsyncMock(return_value={"group_name": "演示站交流群"}))
+        plugin = make_plugin(cfg, context=ctx)
+        ev1 = make_group_event([Plain("演示站杠杠的")], sender=TARGET, role="member", group=GROUP, msg_id="9901", bot=bot)
+        plugin.group_admin.record_group_message(ev1)
+        await plugin.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot, urgent=True)
+        prompt_g1 = judge.text_chat.await_args.kwargs["prompt"]
+        self.assertIn("演示站交流群", prompt_g1)
+        self.assertIn("demo.cc", prompt_g1)
+        self.assertIn("讨论演示站相关不算广告", prompt_g1)
+
 
 if __name__ == "__main__":
     unittest.main()

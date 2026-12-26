@@ -237,11 +237,18 @@
     "hint": "主人、群主和管理员已自动豁免；可额外填写允许发公告的成员 QQ，避免误撤或误禁。"
   },
   "ad_patrol_allowed_sites": {
-    "description": "广告巡检白名单网站/允许提及的站点",
+    "description": "广告巡检白名单网站/允许提及的站点（全群通用）",
     "type": "list",
     "items": {"type": "string"},
     "default": [],
-    "hint": "填在这里的自家网站、域名或服务名会发给巡检判断模型明确放行，群友分享、推荐或提及这些网址不算外部广告。"
+    "hint": "填在这里的自家网站、域名或服务名会在所有开启巡检的群中放行，群友分享、推荐或提及这些网址不算外部广告。"
+  },
+  "ad_patrol_group_allowed_sites": {
+    "description": "广告巡检分群专属白名单网站（仅限指定群）",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "按“群号: 站点1, 站点2”格式填写（每行一条），例如“123456789: https://example.com, demo.cc, 本群站名”；只对该群生效，绝不影响其他群。"
   },
   "ad_patrol_instant_trigger_keywords": {
     "description": "广告巡检立即触发关键词",
@@ -251,10 +258,17 @@
     "hint": "非豁免群友发言命中任一关键词时会立即触发广告审核（不等满轮数）。普通词自动忽略大小写和中间空格（例如填入 点com、点cn、点ai）；若以 re: 开头则按正则表达式匹配（例如 re:加[微vV]）。"
   },
   "ad_patrol_custom_rules": {
-    "description": "广告巡检自定义补充规则",
+    "description": "广告巡检自定义补充规则（全群通用）",
     "type": "string",
     "default": "",
-    "hint": "可选；填写本群额外的放行或拦截要求（例如哪些外链/口号算广告、哪些正常讨论要放过），留空使用默认规则。"
+    "hint": "可选；填写所有巡检群通用的放行或拦截要求，留空使用默认规则。"
+  },
+  "ad_patrol_group_custom_rules": {
+    "description": "广告巡检分群专属补充规则（仅限指定群）",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "按“群号: 该群专属审核规则”格式填写（每行一条），例如“123456789: 讨论本站产品不算广告，其他竞品一律拦截”；只对该群生效，绝不影响其他群。"
   },
   "summary_enabled": {
     "description": "启用群聊总结",
