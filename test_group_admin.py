@@ -1,0 +1,890 @@
+"""验证身份联动群管理（禁言/撤回/踢人/改群昵称）、入群审核、退群通知与智能广告巡检。"""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from astrbot.api.message_components import At, Image, Plain, Reply
+from astrbot.core.agent.tool import FunctionTool, ToolSet
+from astrbot.core.provider.register import llm_tools
+
+from .group_admin import (
+    ADMIN_RESULT_KEY,
+    ADMIN_TOOLS,
+    BAN_TOOL,
+    DELIVERED_REPLY_KEY,
+    KICK_TOOL,
+    QUERY_MEMBER_TOOL,
+    RECALL_TOOL,
+    GroupAdminService,
+    detect_external_urls,
+    detect_instant_trigger_hits,
+    evaluate_join_request,
+    parse_ad_patrol_json,
+)
+from .main import ModelReplyTrigger, QQGroupFunPlugin
+
+
+OWNER = "100000001"
+ADMIN = "100000011"
+MEMBER = "100000022"
+TARGET = "100000033"
+BOT = "100000009"
+GROUP = "200000001"
+
+
+def make_group_event(
+    parts,
+    *,
+    sender=MEMBER,
+    role="member",
+    group=GROUP,
+    msg_id="50001",
+    post_type="message",
+    raw_extra=None,
+    bot=None,
+    with_send=False,
+):
+    """构造隔离的 QQ 群消息/通知/请求事件，不触及真实群聊。"""
+    extras = {}
+    results = {}
+    raw = {
+        "post_type": post_type,
+        "message_type": "group",
+        "user_id": int(sender),
+        "group_id": int(group),
+        "message_id": int(msg_id) if str(msg_id).isdigit() else msg_id,
+        "sender": {
+            "user_id": int(sender),
+            "role": role,
+            "nickname": f"昵称_{sender}",
+        },
+        "message": [],
+    }
+    if raw_extra:
+        raw.update(raw_extra)
+    ev = SimpleNamespace(
+        unified_msg_origin=f"default:GroupMessage:{group}",
+        message_obj=SimpleNamespace(raw_message=raw, message_id=msg_id),
+        get_messages=lambda: parts,
+        get_sender_id=lambda: sender,
+        get_group_id=lambda: group,
+        get_self_id=lambda: BOT,
+        get_platform_name=lambda: "aiocqhttp",
+        get_extra=lambda key, default=None: extras.get(key, default),
+        set_extra=lambda key, value: extras.__setitem__(key, value),
+        plain_result=lambda text: SimpleNamespace(text=text),
+        set_result=lambda value: results.__setitem__("result", value),
+        get_result=lambda: results.get("result"),
+        clear_result=lambda: results.pop("result", None),
+        bot=bot,
+    )
+    if with_send:
+        ev.send = AsyncMock()
+    return ev
+
+
+def make_plugin(config=None, context=None):
+    """创建不依赖外部网络的隔离插件实例。"""
+    plugin = object.__new__(QQGroupFunPlugin)
+    defaults = {
+        "owner_qq": OWNER,
+        "group_admin_enabled": True,
+        "group_admin_whitelist": [GROUP],
+        "ban_default_minutes": 10,
+        "ban_max_minutes": 1440,
+        "leave_notify_enabled": True,
+        "join_review_enabled": True,
+        "join_min_level": 5,
+        "join_accept_words": ["口令通过"],
+        "join_reject_words": ["广告黑词"],
+        "join_block_qqs": ["999999999"],
+        "join_no_match_reject": False,
+        "join_notify_group": True,
+        "ad_patrol_enabled": True,
+        "ad_patrol_interval": 5,
+        "ad_patrol_provider_id": "judge-model",
+        "ad_patrol_max_ban_minutes": 1440,
+        "ad_patrol_group_whitelist": [GROUP],
+        "ad_patrol_exempt_qqs": ["888888888"],
+        "ad_patrol_instant_trigger_keywords": [],
+        "active_reply_timeout_seconds": 20,
+    }
+    defaults.update(config or {})
+    plugin.config = defaults
+    plugin.context = context
+    plugin._like_cooldowns = {}
+    plugin._restore_astrna = None
+    plugin._active_reply_bridge = None
+    plugin._group_chat_context = None
+    plugin.group_admin = GroupAdminService(context, plugin.config)
+    return plugin
+
+
+class GroupAdminStaticTests(unittest.TestCase):
+    def test_admin_tools_are_registered_on_astrbot(self):
+        for name in (*ADMIN_TOOLS, QUERY_MEMBER_TOOL):
+            tool = llm_tools.get_func(name)
+            self.assertIsNotNone(tool, name)
+            self.assertEqual(tool.name, name)
+
+    def test_join_review_rules_priority(self):
+        cfg = {
+            "join_block_qqs": ["999999999"],
+            "join_min_level": 5,
+            "join_reject_words": ["代刷"],
+            "join_accept_words": ["示例暗号"],
+            "join_no_match_reject": False,
+        }
+        # 黑名单优先拒绝
+        self.assertEqual(
+            evaluate_join_request(cfg, "999999999", "答案：示例暗号", 50)[0], False
+        )
+        # 等级不足拒绝；隐藏等级（None）不因等级误拒
+        self.assertEqual(
+            evaluate_join_request(cfg, "123456", "答案：示例暗号", 2)[0], False
+        )
+        self.assertEqual(
+            evaluate_join_request(cfg, "123456", "问题：暗号\n答案：示例暗号", None)[0],
+            True,
+        )
+        # 黑词优先于白词
+        self.assertEqual(
+            evaluate_join_request(cfg, "123456", "答案：示例暗号 代刷", 20)[0], False
+        )
+        # 未命中白词默认转人工
+        self.assertIsNone(
+            evaluate_join_request(cfg, "123456", "答案：随便写点", 20)[0]
+        )
+        # 开启未命中白词自动驳回后拒绝
+        cfg["join_no_match_reject"] = True
+        self.assertEqual(
+            evaluate_join_request(cfg, "123456", "答案：随便写点", 20)[0], False
+        )
+
+    def test_parse_ad_patrol_json_supports_fenced_and_plain(self):
+        fenced = '```json\n{"action_needed": true, "targets": [{"msg_index": 2, "recall": true, "ban_minutes": 10}]}\n```'
+        parsed = parse_ad_patrol_json(fenced)
+        self.assertTrue(parsed["action_needed"])
+        self.assertEqual(parsed["targets"][0]["msg_index"], 2)
+        self.assertIsNone(parse_ad_patrol_json("不是JSON"))
+
+    def test_detect_instant_trigger_keywords_and_regex(self):
+        rules = ["点com", "点cn", "点ai", "re:加\\s*[微vV]", "re:[无效正则"]
+        self.assertEqual(detect_instant_trigger_hits("今天一起打游戏吗", rules), [])
+        self.assertEqual(detect_instant_trigger_hits("好玩的网站去 abc 点 COM", rules), ["点com"])
+        self.assertEqual(detect_instant_trigger_hits("便宜中转用 xxx点ai 哈哈", rules), ["点ai"])
+        self.assertEqual(detect_instant_trigger_hits("上官网 demo 点 cn 看看", rules), ["点cn"])
+        self.assertEqual(
+            detect_instant_trigger_hits("私聊 加 V 领免费额度", rules),
+            ["re:加\\s*[微vV]"],
+        )
+
+    def test_active_reply_trigger_ignores_notice_and_request(self):
+        ModelReplyTrigger.config = {
+            "active_reply_enabled": True,
+            "active_reply_group_whitelist": [],
+        }
+        try:
+            notice_ev = make_group_event([], post_type="notice")
+            req_ev = make_group_event([], post_type="request")
+            msg_ev = make_group_event([Plain("正常聊天")], post_type="message")
+            self.assertFalse(ModelReplyTrigger().filter(notice_ev, {}))
+            self.assertFalse(ModelReplyTrigger().filter(req_ev, {}))
+            self.assertTrue(ModelReplyTrigger().filter(msg_ev, {}))
+        finally:
+            ModelReplyTrigger.config = None
+
+
+class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tiered_permissions_and_natural_model_return(self):
+        bot = SimpleNamespace(
+            call_action=AsyncMock(
+                side_effect=lambda action, **kw: (
+                    {"user_id": int(TARGET), "group_id": int(GROUP), "role": "member", "nickname": "小广告"}
+                    if action == "get_group_member_info"
+                    else {"status": "ok", "retcode": 0}
+                )
+            )
+        )
+        main_provider = SimpleNamespace(
+            text_chat=AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text="好的管理大大，已经把小广告禁言10分钟冷静一下啦！"
+                )
+            )
+        )
+        context = SimpleNamespace(
+            get_using_provider_async=AsyncMock(return_value=main_provider),
+            persona_mgr=SimpleNamespace(
+                get_default_persona_v3=AsyncMock(return_value={"prompt": "你是可爱的小助手"})
+            ),
+        )
+        plugin_offline = make_plugin()
+        plugin_live = make_plugin(context=context)
+
+        # 普通成员尝试禁言、撤回、踢人全部被强制拦截，绝不调用管理接口
+        member_ban = make_group_event([At(qq=TARGET), Plain("禁言他")], sender=MEMBER, role="member", bot=bot)
+        res = await plugin_offline.ban_qq_member(member_ban, target_qq=TARGET, duration_seconds=600)
+        self.assertIsNone(res)
+        self.assertEqual(member_ban.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
+        self.assertIn("普通群友不能操作", member_ban.get_result().text)
+        bot.call_action.assert_not_awaited()
+
+        member_kick = make_group_event([At(qq=TARGET), Plain("踢了他")], sender=MEMBER, role="member", bot=bot)
+        res = await plugin_offline.kick_qq_member(member_kick, target_qq=TARGET)
+        self.assertIsNone(res)
+        self.assertEqual(member_kick.get_extra(ADMIN_RESULT_KEY), ("kick", "permission_denied"))
+        self.assertIn("只听主人", member_kick.get_result().text)
+        bot.call_action.assert_not_awaited()
+
+        # 群管理员可以禁言，但不能踢人（分层权限）
+        admin_kick = make_group_event([At(qq=TARGET), Plain("踢了他")], sender=ADMIN, role="admin", bot=bot)
+        res = await plugin_offline.kick_qq_member(admin_kick, target_qq=TARGET)
+        self.assertIsNone(res)
+        self.assertEqual(admin_kick.get_extra(ADMIN_RESULT_KEY), ("kick", "permission_denied"))
+        bot.call_action.assert_not_awaited()
+
+        # 有主模型时：禁言成功后调用无工具主模型生成自然回复、只发一次并清空 result，返回 None 结束循环
+        admin_ban = make_group_event(
+            [At(qq=TARGET), Plain("禁言10分钟")],
+            sender=ADMIN,
+            role="admin",
+            bot=bot,
+            with_send=True,
+        )
+        res = await plugin_live.ban_qq_member(admin_ban, target_qq=TARGET, duration_seconds=600)
+        self.assertIsNone(res)
+        self.assertEqual(admin_ban.get_extra(ADMIN_RESULT_KEY), ("ban", "success"))
+        main_provider.text_chat.assert_awaited_once()
+        self.assertIsNone(main_provider.text_chat.await_args.kwargs["func_tool"])
+        self.assertIn("可爱的小助手", main_provider.text_chat.await_args.kwargs["system_prompt"])
+        admin_ban.send.assert_awaited_once()
+        self.assertIn("禁言10分钟", admin_ban.send.await_args.args[0].text)
+        self.assertIsNone(admin_ban.get_result())
+        ban_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"]
+        self.assertEqual(len(ban_calls), 1)
+        self.assertEqual(ban_calls[0].kwargs["duration"], 600)
+
+        # 同轮重复调禁言工具直接止损返回 None，不再调 QQ 接口也不再重复发消息
+        repeat = await plugin_live.ban_qq_member(admin_ban, target_qq=TARGET, duration_seconds=600)
+        self.assertIsNone(repeat)
+        admin_ban.send.assert_awaited_once()
+        ban_calls_after = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"]
+        self.assertEqual(len(ban_calls_after), 1)
+
+        # 固定主人踢人成功并结束循环；同轮再调直接止损（杜绝重复踢人）
+        owner_kick = make_group_event([At(qq=TARGET), Plain("踢出去")], sender=OWNER, role="member", bot=bot)
+        res = await plugin_offline.kick_qq_member(owner_kick, target_qq=TARGET)
+        self.assertIsNone(res)
+        self.assertEqual(owner_kick.get_extra(ADMIN_RESULT_KEY), ("kick", "success"))
+        self.assertIn("请出群里", owner_kick.get_result().text)
+        repeat_kick = await plugin_offline.kick_qq_member(owner_kick, target_qq=TARGET)
+        self.assertIsNone(repeat_kick)
+        kick_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_kick"]
+        self.assertEqual(len(kick_calls), 1)
+
+    async def test_protected_targets_cannot_be_banned_or_kicked(self):
+        bot = SimpleNamespace(
+            call_action=AsyncMock(
+                side_effect=lambda action, **kw: (
+                    {"user_id": int(ADMIN), "group_id": int(GROUP), "role": "admin", "nickname": "管理A"}
+                    if action == "get_group_member_info"
+                    else {"status": "ok"}
+                )
+            )
+        )
+        plugin = make_plugin()
+        ev = make_group_event([At(qq=ADMIN), Plain("禁言他")], sender=OWNER, role="member", bot=bot)
+        res = await plugin.ban_qq_member(ev, target_qq=ADMIN, duration_seconds=600)
+        self.assertIsNone(res)
+        self.assertEqual(ev.get_extra(ADMIN_RESULT_KEY), ("ban", "protected"))
+        self.assertIn("不能对群管理员执行", ev.get_result().text)
+        ban_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"]
+        self.assertEqual(len(ban_calls), 0)
+
+    async def test_recall_reply_message_and_member_history(self):
+        bot = SimpleNamespace(
+            call_action=AsyncMock(
+                side_effect=lambda action, **kw: (
+                    {
+                        "messages": [
+                            {"message_id": 9001, "sender": {"user_id": int(TARGET)}},
+                            {"message_id": 9002, "sender": {"user_id": int(MEMBER)}},
+                            {"message_id": 9003, "sender": {"user_id": int(TARGET)}},
+                        ]
+                    }
+                    if action == "get_group_msg_history"
+                    else {"status": "ok"}
+                )
+            )
+        )
+        plugin = make_plugin()
+
+        # 引用单条撤回
+        ev_reply = make_group_event(
+            [Reply(id=8801, sender_id=TARGET), Plain("撤回这条")],
+            sender=ADMIN,
+            role="admin",
+            bot=bot,
+        )
+        res = await plugin.recall_qq_message(ev_reply, count=1)
+        self.assertIsNone(res)
+        self.assertEqual(ev_reply.get_extra(ADMIN_RESULT_KEY), ("recall", "success"))
+        self.assertIn("撤回啦", ev_reply.get_extra(DELIVERED_REPLY_KEY))
+        bot.call_action.assert_any_await(action="delete_msg", message_id=8801)
+
+        # 按成员撤回最近 2 条
+        ev_batch = make_group_event(
+            [At(qq=TARGET), Plain("撤回他最近2条")],
+            sender=OWNER,
+            role="member",
+            bot=bot,
+        )
+        res2 = await plugin.recall_qq_message(ev_batch, target_qq=TARGET, count=2)
+        self.assertIsNone(res2)
+        self.assertEqual(ev_batch.get_extra(ADMIN_RESULT_KEY), ("recall", "success"))
+        self.assertIn("2 条消息", ev_batch.get_extra(DELIVERED_REPLY_KEY))
+        bot.call_action.assert_any_await(action="delete_msg", message_id=9003)
+        bot.call_action.assert_any_await(action="delete_msg", message_id=9001)
+
+    async def test_admin_tools_removed_outside_whitelist(self):
+        plugin = make_plugin({"group_admin_whitelist": [GROUP]})
+        shared = ToolSet(
+            tools=[
+                FunctionTool(name=name, description="测试", parameters={})
+                for name in ADMIN_TOOLS
+            ]
+        )
+        other_group_event = make_group_event([Plain("禁言他")], group="111222333")
+        request = SimpleNamespace(system_prompt="原人设", func_tool=shared)
+        await plugin.prepare_fun_tools(other_group_event, request)
+        for name in ADMIN_TOOLS:
+            self.assertIsNone(request.func_tool.get_tool(name))
+            self.assertIsNotNone(shared.get_tool(name))
+
+    async def test_no_at_resolution_by_nickname_card_context_and_ambiguity_guard(self):
+        silent_qq = "100000044"
+        xm1 = "100000051"
+        xm2 = "100000052"
+        members = [
+            {"user_id": int(TARGET), "nickname": "路人甲", "card": "测试-小广告", "role": "member"},
+            {"user_id": int(silent_qq), "nickname": "沉默群友六花", "card": "", "role": "member"},
+            {"user_id": int(xm1), "nickname": "小明一号", "card": "", "role": "member"},
+            {"user_id": int(xm2), "nickname": "小明二号", "card": "", "role": "member"},
+        ]
+
+        def fake_action(action, **kw):
+            if action == "get_group_member_list":
+                return members
+            if action == "get_group_member_info":
+                uid = int(kw["user_id"])
+                for m in members:
+                    if m["user_id"] == uid:
+                        return {**m, "group_id": int(GROUP)}
+            if action == "get_group_msg_history":
+                return {"messages": [{"message_id": 9501, "sender": {"user_id": int(TARGET)}}]}
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin()
+
+        # 先记录一条近期发言（带群名片和昵称），验证近期发言参考会进入 extra_user_content_parts 且不污染 system_prompt
+        spam_ev = make_group_event(
+            [Plain("刷单兼职日赚500")],
+            sender=TARGET,
+            role="member",
+            msg_id="9501",
+            raw_extra={
+                "sender": {
+                    "user_id": int(TARGET),
+                    "role": "member",
+                    "card": "测试-小广告",
+                    "nickname": "路人甲",
+                }
+            },
+            bot=bot,
+        )
+        plugin.group_admin.record_group_message(spam_ev)
+
+        shared = ToolSet(
+            tools=[FunctionTool(name=name, description="测试", parameters={}) for name in ADMIN_TOOLS]
+        )
+        req = SimpleNamespace(
+            system_prompt="原人设",
+            func_tool=shared,
+            extra_user_content_parts=[],
+        )
+        probe_ev = make_group_event([Plain("把刚才发广告的禁言")], sender=ADMIN, role="admin", msg_id="9502", bot=bot)
+        await plugin.prepare_fun_tools(probe_ev, req)
+        self.assertEqual(len(req.extra_user_content_parts), 1)
+        self.assertIn("测试-小广告", req.extra_user_content_parts[0].text)
+        self.assertNotIn("测试-小广告", req.system_prompt)
+
+        # 1. 群管不 @ 直接用昵称/群名片子串禁言近期发言者
+        ev_ban_recent = make_group_event([Plain("把小广告禁言10分钟")], sender=ADMIN, role="admin", bot=bot)
+        await plugin.ban_qq_member(ev_ban_recent, target_name="小广告", duration_seconds=600)
+        self.assertEqual(ev_ban_recent.get_extra(ADMIN_RESULT_KEY), ("ban", "success"))
+        bot.call_action.assert_any_await(
+            action="set_group_ban", group_id=int(GROUP), user_id=int(TARGET), duration=600
+        )
+
+        # 2. 群管不 @ 禁言/解禁沉默群友（自动查群成员列表唯一子串命中）
+        ev_unban_silent = make_group_event([Plain("给六花解禁")], sender=ADMIN, role="admin", bot=bot)
+        await plugin.ban_qq_member(ev_unban_silent, target_qq="六花", duration_seconds=0)
+        self.assertEqual(ev_unban_silent.get_extra(ADMIN_RESULT_KEY), ("ban", "success"))
+        bot.call_action.assert_any_await(
+            action="set_group_ban", group_id=int(GROUP), user_id=int(silent_qq), duration=0
+        )
+
+        # 3. 群内存在两位“小明”时绝不乱禁，返回 ambiguous_target 并提示候选名单
+        bot.call_action.reset_mock()
+        ev_amb = make_group_event([Plain("把小明禁言10分钟")], sender=ADMIN, role="admin", bot=bot)
+        await plugin.ban_qq_member(ev_amb, target_name="小明", duration_seconds=600)
+        self.assertEqual(ev_amb.get_extra(ADMIN_RESULT_KEY), ("ban", "ambiguous_target"))
+        self.assertIn("小明一号", ev_amb.get_result().text)
+        self.assertIn("小明二号", ev_amb.get_result().text)
+        self.assertEqual(
+            [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"],
+            [],
+        )
+
+        # 4. 撤回不引用不 @，按昵称撤回目标近期消息
+        ev_recall = make_group_event([Plain("撤回路人甲刚才那条")], sender=ADMIN, role="admin", bot=bot)
+        await plugin.recall_qq_message(ev_recall, target_name="路人甲", count=1)
+        self.assertEqual(ev_recall.get_extra(ADMIN_RESULT_KEY), ("recall", "success"))
+        bot.call_action.assert_any_await(action="delete_msg", message_id=9501)
+
+        # 5. 踢人高危严格策略：沉默成员模糊子串不允许乱踢；精确全名或活跃发言者唯一命中才允许
+        ev_kick_fuzzy_silent = make_group_event([Plain("把六花踢了")], sender=OWNER, role="member", bot=bot)
+        await plugin.kick_qq_member(ev_kick_fuzzy_silent, target_name="六花")
+        self.assertEqual(ev_kick_fuzzy_silent.get_extra(ADMIN_RESULT_KEY), ("kick", "invalid_target"))
+
+        ev_kick_exact_silent = make_group_event([Plain("把沉默群友六花踢了")], sender=OWNER, role="member", bot=bot)
+        await plugin.kick_qq_member(ev_kick_exact_silent, target_name="沉默群友六花")
+        self.assertEqual(ev_kick_exact_silent.get_extra(ADMIN_RESULT_KEY), ("kick", "success"))
+        bot.call_action.assert_any_await(
+            action="set_group_kick",
+            group_id=int(GROUP),
+            user_id=int(silent_qq),
+            reject_add_request=False,
+        )
+
+        ev_kick_active = make_group_event([Plain("把小广告踢出去")], sender=OWNER, role="member", bot=bot)
+        await plugin.kick_qq_member(ev_kick_active, target_name="小广告")
+        self.assertEqual(ev_kick_active.get_extra(ADMIN_RESULT_KEY), ("kick", "success"))
+        bot.call_action.assert_any_await(
+            action="set_group_kick",
+            group_id=int(GROUP),
+            user_id=int(TARGET),
+            reject_add_request=False,
+        )
+
+    async def test_join_request_and_leave_notice_handlers(self):
+        bot = SimpleNamespace(
+            call_action=AsyncMock(
+                side_effect=lambda action, **kw: (
+                    {"nickname": "新人小A", "qqLevel": 18}
+                    if action == "get_stranger_info"
+                    else {"status": "ok"}
+                )
+            )
+        )
+        plugin = make_plugin()
+
+        # 命中白词自动同意 + 群内通知
+        join_ev = make_group_event(
+            [],
+            sender="555555555",
+            post_type="request",
+            raw_extra={
+                "request_type": "group",
+                "sub_type": "add",
+                "flag": "flag_123",
+                "comment": "问题：入群口令\n答案：口令通过",
+            },
+            bot=bot,
+        )
+        await plugin.monitor_group_admin_events(join_ev)
+        bot.call_action.assert_any_await(
+            action="set_group_add_request",
+            flag="flag_123",
+            sub_type="add",
+            approve=True,
+            reason="",
+        )
+        send_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"]
+        self.assertEqual(len(send_calls), 1)
+        self.assertIn("已自动同意", send_calls[0].kwargs["message"])
+
+        # 退群发送简洁固定通知，不消耗模型
+        bot.call_action.reset_mock()
+        leave_ev = make_group_event(
+            [],
+            sender="666666666",
+            post_type="notice",
+            raw_extra={"notice_type": "group_decrease", "sub_type": "leave"},
+            bot=bot,
+        )
+        await plugin.monitor_group_admin_events(leave_ev)
+        bot.call_action.assert_any_await(
+            action="send_group_msg",
+            group_id=int(GROUP),
+            message="新人小A(666666666) 主动退群了",
+        )
+        # 退群事件已同步记入近期群动态上下文，零额外模型消耗
+        hint = plugin.group_admin.format_recent_speakers_hint(GROUP)
+        self.assertIn("新人小A", hint)
+        self.assertIn("主动退群了", hint)
+
+    async def test_query_member_tool_zero_llm_search_and_owner_leave_tracking(self):
+        members = [
+            {"user_id": int(ADMIN), "nickname": "测试管理", "card": "群管理A", "role": "admin"},
+            {"user_id": int(MEMBER), "nickname": "六花花～", "card": "", "role": "member"},
+        ]
+        bot = SimpleNamespace(
+            call_action=AsyncMock(
+                side_effect=lambda action, **kw: (
+                    list(members)
+                    if action == "get_group_member_list"
+                    else {"nickname": "主人小号", "qqLevel": 50}
+                    if action == "get_stranger_info"
+                    else {"status": "ok"}
+                )
+            )
+        )
+        # context=None 证明纯本地/接口搜索完全不调用任何额外模型，也不单独发消息
+        plugin = make_plugin(context=None)
+
+        # 模拟固定主人主动退群
+        leave_ev = make_group_event(
+            [],
+            sender=OWNER,
+            post_type="notice",
+            raw_extra={"notice_type": "group_decrease", "sub_type": "leave"},
+            bot=bot,
+        )
+        await plugin.monitor_group_admin_events(leave_ev)
+
+        q_ev = make_group_event([Plain("你主人呢")], sender=MEMBER, role="member", bot=bot, with_send=True)
+        owner_res = await plugin.query_qq_member(q_ev, query="主人")
+        self.assertIn("不在群", owner_res)
+        self.assertIn("主动退群了", owner_res)
+        q_ev.send.assert_not_awaited()
+
+        # 按昵称找在群成员并看到群身份
+        name_res = await plugin.query_qq_member(q_ev, query="六花花")
+        self.assertIn("六花花～", name_res)
+        self.assertIn("普通成员", name_res)
+
+        # 按身份找群管理员
+        admin_res = await plugin.query_qq_member(q_ev, query="管理员")
+        self.assertIn("群管理A", admin_res)
+        self.assertIn("管理员", admin_res)
+
+        # 近期群动态上下文中也能直接看到固定主人已退群和发言者真实身份
+        plugin.group_admin.record_group_message(
+            make_group_event([Plain("我在")], sender=ADMIN, role="admin", msg_id="8101", bot=bot)
+        )
+        # 验证精简模式只输出去重后的发言人身份与 QQ，不重复携带发言正文（省 token）
+        compact_hint = plugin.group_admin.format_recent_speakers_hint(
+            GROUP, include_snippets=False
+        )
+        self.assertIn("管理员", compact_hint)
+        self.assertIn("固定主人", compact_hint)
+        self.assertNotIn("我在", compact_hint)
+
+    async def test_set_group_card_permissions_protection_no_at_and_allowed_sites_prompt(self):
+        members = [
+            {"user_id": int(OWNER), "nickname": "主人", "card": "主人", "role": "owner"},
+            {"user_id": int(ADMIN), "nickname": "测试管理", "card": "管理A", "role": "admin"},
+            {"user_id": int(TARGET), "nickname": "路人甲", "card": "六花小号", "role": "member"},
+        ]
+
+        def fake_action(action, **kw):
+            if action == "get_group_member_list":
+                return list(members)
+            if action == "get_group_member_info":
+                uid = int(kw["user_id"])
+                for m in members:
+                    if m["user_id"] == uid:
+                        return {**m, "group_id": int(GROUP)}
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin(
+            {
+                "ad_patrol_allowed_sites": [
+                    "示例站.com",
+                    "api.示例站.com",
+                    "demo-site.xyz",
+                    "https://demo-site.site",
+                ]
+            }
+        )
+
+        # 1. 普通成员无权修改他人群昵称
+        ev_member = make_group_event([Plain("把六花小号群昵称改成测试")], sender=MEMBER, role="member", bot=bot)
+        await plugin.set_qq_group_card(ev_member, target_name="六花小号", card="测试")
+        self.assertEqual(ev_member.get_extra(ADMIN_RESULT_KEY), ("set_card", "permission_denied"))
+        self.assertEqual(
+            [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_card"],
+            [],
+        )
+
+        # 2. 群管理员不能修改固定主人的群昵称，但可以免 @ 按名字修改普通成员群昵称
+        ev_admin_owner = make_group_event([Plain("改主人群昵称")], sender=ADMIN, role="admin", bot=bot)
+        await plugin.set_qq_group_card(ev_admin_owner, target_qq=OWNER, card="恶搞")
+        self.assertEqual(ev_admin_owner.get_extra(ADMIN_RESULT_KEY), ("set_card", "protected"))
+
+        ev_admin_ok = make_group_event([Plain("把六花小号群昵称改成萌新六花")], sender=ADMIN, role="admin", bot=bot)
+        await plugin.set_qq_group_card(ev_admin_ok, target_name="六花小号", card="萌新六花")
+        self.assertEqual(ev_admin_ok.get_extra(ADMIN_RESULT_KEY), ("set_card", "success"))
+        bot.call_action.assert_any_await(
+            action="set_group_card", group_id=int(GROUP), user_id=int(TARGET), card="萌新六花"
+        )
+        # 改名后已更新本地名称缓存
+        self.assertEqual(plugin.group_admin._known_names[TARGET], "萌新六花")
+
+        # 3. 固定主人清空群昵称（card=""）恢复默认
+        ev_clear = make_group_event([Plain("清空六花小号群昵称")], sender=OWNER, role="owner", bot=bot)
+        await plugin.set_qq_group_card(ev_clear, target_qq=TARGET, card="")
+        self.assertEqual(ev_clear.get_extra(ADMIN_RESULT_KEY), ("set_card", "success"))
+        bot.call_action.assert_any_await(
+            action="set_group_card", group_id=int(GROUP), user_id=int(TARGET), card=""
+        )
+
+        # 4. 验证广告白名单网站已注入发给判断模型的提示词中
+        judge = SimpleNamespace(
+            text_chat=AsyncMock(return_value=SimpleNamespace(completion_text='{"action_needed": false, "targets": []}'))
+        )
+        plugin.context = SimpleNamespace(get_provider_by_id=lambda pid: judge)
+        plugin.group_admin.context = plugin.context
+        plugin.group_admin.record_group_message(
+            make_group_event([Plain("访问官网 https://示例站.com")], sender=TARGET, role="member", msg_id="9901", bot=bot)
+        )
+        await plugin.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot)
+        sent_prompt = judge.text_chat.await_args.kwargs["prompt"]
+        for site in ("示例站.com", "api.示例站.com", "demo-site.xyz", "https://demo-site.site"):
+            self.assertIn(site, sent_prompt)
+
+    async def test_fuzzy_search_ad_nickname_scan_instant_url_custom_triggers_and_image_audit(self):
+        allowed = [
+            "示例站.com",
+            "api.示例站.com",
+            "demo-site.xyz",
+            "https://demo-site.site",
+        ]
+        custom_triggers = ["点com", "点cn", "点ai"]
+        # 1. 外链网址检测：命中非白名单外链，忽略自家白名单及小数版本号
+        self.assertEqual(detect_external_urls("使用 0.12 倍的 gpt6.3 怎么样", allowed), [])
+        self.assertEqual(detect_external_urls("备用用 demo-site.xyz 和 https://示例站.com", allowed), [])
+        self.assertEqual(detect_external_urls("中转站就用示例站.com", allowed), [])
+        self.assertEqual(detect_external_urls("中转就用openrouter.ai", allowed), ["openrouter.ai"])
+
+        # 2. 模糊找人与本地广告昵称筛查（含自定义触发词）
+        members = [
+            {"user_id": int(OWNER), "nickname": "AAA群主测试", "card": "", "role": "owner"},
+            {"user_id": 230000001, "nickname": "AAA拯救世界记得带上我的早班", "card": "", "role": "member"},
+            {"user_id": 230000002, "nickname": "六花花～", "card": "", "role": "member"},
+            {"user_id": 300000001, "nickname": "加vx刷单日赚500", "card": "低价发卡网spam.xyz", "role": "member"},
+            {"user_id": 300000002, "nickname": "示例站.com粉丝", "card": "", "role": "member"},
+            {"user_id": 300000003, "nickname": "便宜API看我主页点ai", "card": "", "role": "member"},
+        ]
+        bot = SimpleNamespace(
+            call_action=AsyncMock(
+                side_effect=lambda action, **kw: (
+                    list(members) if action == "get_group_member_list" else {"status": "ok"}
+                )
+            )
+        )
+        plugin = make_plugin(
+            {
+                "ad_patrol_allowed_sites": allowed,
+                "ad_patrol_instant_trigger_keywords": custom_triggers,
+                "ad_patrol_interval": 5,
+            }
+        )
+        q_ev = make_group_event([Plain("查")], sender=OWNER, role="owner", bot=bot)
+
+        # aaaa（4个a）模糊命中 AAA拯救世界...（3个A）
+        res_aaa = await plugin.query_qq_member(q_ev, query="aaaa")
+        self.assertIn("AAA拯救世界记得带上我的早班", res_aaa)
+        self.assertIn("模糊匹配", res_aaa)
+
+        # 错别字「六话花」模糊命中「六花花～」
+        res_typo = await plugin.query_qq_member(q_ev, query="六话花")
+        self.assertIn("六花花～", res_typo)
+
+        # 「广告昵称」本地扫描全群：命中 AAA、外部发卡网与自定义触发词点ai，跳过群主及白名单网站粉丝
+        res_ad_scan = await plugin.query_qq_member(q_ev, query="广告昵称")
+        self.assertIn("AAA拯救世界记得带上我的早班", res_ad_scan)
+        self.assertIn("加vx刷单日赚500", res_ad_scan)
+        self.assertIn("便宜API看我主页点ai", res_ad_scan)
+        self.assertNotIn("AAA群主测试", res_ad_scan)
+        self.assertNotIn("示例站.com粉丝", res_ad_scan)
+
+        # 3. 非白名单外链或自定义触发词（点com/点cn/点ai）第 1 条消息即立刻触发巡检（不等 5 条）
+        plugin.group_admin.run_ad_patrol = AsyncMock(return_value=[])
+        ev_safe_url = make_group_event([Plain("地址是 https://示例站.com")], sender=TARGET, role="member", msg_id="9701", bot=bot)
+        rec_safe = plugin.group_admin.record_group_message(ev_safe_url)
+        self.assertFalse(plugin.group_admin.maybe_schedule_ad_patrol(ev_safe_url, rec_safe))
+
+        ev_ext_url = make_group_event([Plain("中转就用openrouter.ai")], sender=TARGET, role="member", msg_id="9702", bot=bot)
+        rec_ext = plugin.group_admin.record_group_message(ev_ext_url)
+        self.assertTrue(plugin.group_admin.maybe_schedule_ad_patrol(ev_ext_url, rec_ext))
+        for t in list(plugin.group_admin._patrol_tasks):
+            await t
+        plugin.group_admin.run_ad_patrol.assert_awaited_once()
+        self.assertTrue(plugin.group_admin.run_ad_patrol.await_args.kwargs["urgent"])
+
+        # 自定义触发词「点 com」（带空格+大写）同样秒触发；但豁免成员（群主/主人/管理）不触发
+        plugin.group_admin.run_ad_patrol.reset_mock()
+        ev_exempt_kw = make_group_event([Plain("测试一下 点com")], sender=OWNER, role="owner", msg_id="97021", bot=bot)
+        rec_exempt = plugin.group_admin.record_group_message(ev_exempt_kw)
+        self.assertFalse(plugin.group_admin.maybe_schedule_ad_patrol(ev_exempt_kw, rec_exempt))
+
+        ev_custom_kw = make_group_event([Plain("好用网站上 xxx 点 COM")], sender=TARGET, role="member", msg_id="97022", bot=bot)
+        rec_kw = plugin.group_admin.record_group_message(ev_custom_kw)
+        self.assertTrue(plugin.group_admin.maybe_schedule_ad_patrol(ev_custom_kw, rec_kw))
+        for t in list(plugin.group_admin._patrol_tasks):
+            await t
+        plugin.group_admin.run_ad_patrol.assert_awaited_once()
+        self.assertTrue(plugin.group_admin.run_ad_patrol.await_args.kwargs["urgent"])
+
+        # 4. 图片消息 + 命中自定义触发词同步传入 judge_provider.text_chat 并标注图1与触发词提示
+        judge = SimpleNamespace(
+            text_chat=AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text='{"action_needed": true, "targets": [{"msg_index": 1, "recall": true, "ban_minutes": 15, "reason": "图片内含广告与变体网址"}]}'
+                )
+            )
+        )
+        main_p = SimpleNamespace(
+            text_chat=AsyncMock(return_value=SimpleNamespace(completion_text="把那张广告图撤掉并禁言15分钟啦！"))
+        )
+        ctx = SimpleNamespace(
+            get_provider_by_id=lambda pid: judge,
+            get_using_provider_async=AsyncMock(return_value=main_p),
+            persona_mgr=SimpleNamespace(get_default_persona_v3=AsyncMock(return_value={"prompt": "你是小助手"})),
+        )
+        plugin2 = make_plugin(
+            {
+                "ad_patrol_allowed_sites": allowed,
+                "ad_patrol_instant_trigger_keywords": custom_triggers,
+            },
+            context=ctx,
+        )
+        fake_img = Image(file="/tmp/fake_ad_poster.png")
+        ev_img = make_group_event([fake_img, Plain("看图去 abc 点ai")], sender=TARGET, role="member", msg_id="9703", bot=bot)
+        plugin2.group_admin.record_group_message(ev_img)
+        with patch.object(Image, "convert_to_file_path", AsyncMock(return_value="/tmp/fake_ad_poster.png")):
+            actions = await plugin2.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot, urgent=True)
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(judge.text_chat.await_args.kwargs["image_urls"], ["/tmp/fake_ad_poster.png"])
+        self.assertIn("[附带图片: 图1]", judge.text_chat.await_args.kwargs["prompt"])
+        self.assertIn("点ai", judge.text_chat.await_args.kwargs["prompt"])
+        bot.call_action.assert_any_await(action="delete_msg", message_id=9703)
+        bot.call_action.assert_any_await(
+            action="set_group_ban", group_id=int(GROUP), user_id=int(TARGET), duration=15 * 60
+        )
+
+    async def test_ad_patrol_uses_strictly_independent_group_whitelist(self):
+        # 即使在群管理白名单内，广告巡检独立白名单留空或未包含该群时也绝不触发。
+        plugin_empty = make_plugin(
+            {"group_admin_whitelist": [GROUP], "ad_patrol_group_whitelist": []}
+        )
+        ev = make_group_event([Plain("刷单广告")], sender=TARGET, role="member", msg_id="7101")
+        rec = plugin_empty.group_admin.record_group_message(ev)
+        self.assertFalse(plugin_empty.group_admin.maybe_schedule_ad_patrol(ev, rec))
+
+        # 广告巡检独立白名单可单独开启某个群，即使该群不在群管理白名单中。
+        other_group = "998877665"
+        plugin_only_other = make_plugin(
+            {
+                "group_admin_whitelist": [GROUP],
+                "ad_patrol_group_whitelist": [other_group],
+                "ad_patrol_interval": 1,
+            }
+        )
+        ev_in_admin_only = make_group_event(
+            [Plain("测试")], sender=TARGET, role="member", group=GROUP, msg_id="7102"
+        )
+        rec1 = plugin_only_other.group_admin.record_group_message(ev_in_admin_only)
+        self.assertFalse(plugin_only_other.group_admin.maybe_schedule_ad_patrol(ev_in_admin_only, rec1))
+        self.assertTrue(plugin_only_other.group_admin._ad_patrol_group_allowed(other_group))
+        self.assertFalse(plugin_only_other.group_admin._ad_patrol_group_allowed(GROUP))
+
+    async def test_ad_patrol_triggers_every_5_messages_recalls_bans_never_kicks_and_replies_naturally(self):
+        judge_provider = SimpleNamespace(
+            text_chat=AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text=(
+                        '{"action_needed": true, "targets": ['
+                        '{"msg_index": 1, "recall": true, "ban_minutes": 60, "reason": "豁免测试"},'
+                        '{"msg_index": 4, "recall": true, "ban_minutes": 99999, "kick": true, "reason": "发兼职刷单广告"}'
+                        ']}'
+                    )
+                )
+            )
+        )
+        main_provider = SimpleNamespace(
+            text_chat=AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text="刚把群里发刷单广告的消息撤啦，顺手禁言冷静一下，大家别发广告哦～"
+                )
+            )
+        )
+        context = SimpleNamespace(
+            get_provider_by_id=lambda pid: judge_provider if pid == "judge-model" else None,
+            get_using_provider_async=AsyncMock(return_value=main_provider),
+            persona_mgr=SimpleNamespace(
+                get_default_persona_v3=AsyncMock(return_value={"prompt": "你是活泼可爱的小助手"})
+            ),
+        )
+        bot = SimpleNamespace(call_action=AsyncMock(return_value={"status": "ok"}))
+        plugin = make_plugin(context=context)
+
+        # 依次发 5 条消息：1=主人(豁免)、2=白名单成员(豁免)、3=正常聊天、4=广告消息、5=正常聊天
+        msgs = [
+            make_group_event([Plain("今天天气不错")], sender=OWNER, role="member", msg_id="7001", bot=bot),
+            make_group_event([Plain("群内正常公告")], sender="888888888", role="member", msg_id="7002", bot=bot),
+            make_group_event([Plain("下午玩啥游戏")], sender=MEMBER, role="member", msg_id="7003", bot=bot),
+            make_group_event([Plain("加V日赚500刷单兼职")], sender=TARGET, role="member", msg_id="7004", bot=bot),
+            make_group_event([Plain("开黑去")], sender=MEMBER, role="member", msg_id="7005", bot=bot),
+        ]
+        for idx, ev in enumerate(msgs, 1):
+            rec = plugin.group_admin.record_group_message(ev)
+            if idx < 5:
+                self.assertFalse(plugin.group_admin.maybe_schedule_ad_patrol(ev, rec))
+            else:
+                # 直接同步调用 run_ad_patrol 验证完整链路
+                actions = await plugin.group_admin.run_ad_patrol(GROUP, ev.unified_msg_origin, bot)
+
+        # 只处理了第 4 条广告消息；第 1 条主人消息被强制豁免；绝不会调用踢人；禁言时长被上限 1440 分钟钳制
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["sender_qq"], TARGET)
+        self.assertTrue(actions[0]["recalled"])
+        self.assertEqual(actions[0]["ban_seconds"], 1440 * 60)
+
+        called_actions = [c.kwargs.get("action") for c in bot.call_action.await_args_list]
+        self.assertNotIn("set_group_kick", called_actions)
+        bot.call_action.assert_any_await(action="delete_msg", message_id=7004)
+        bot.call_action.assert_any_await(
+            action="set_group_ban",
+            group_id=int(GROUP),
+            user_id=int(TARGET),
+            duration=1440 * 60,
+        )
+        # 主聊天模型带着当前人设生成了自然回复并发到了群里
+        main_provider.text_chat.assert_awaited_once()
+        self.assertIn("活泼可爱的小助手", main_provider.text_chat.await_args.kwargs["system_prompt"])
+        bot.call_action.assert_any_await(
+            action="send_group_msg",
+            group_id=int(GROUP),
+            message="刚把群里发刷单广告的消息撤啦，顺手禁言冷静一下，大家别发广告哦～",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,235 @@
+{
+  "dog_voice_enabled": {
+    "description": "启用大狗语音",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，在允许的群里发送“大狗大狗”会随机发一条内置语音；默认关闭，按需开启。"
+  },
+  "homepage_like_enabled": {
+    "description": "启用主页点赞",
+    "type": "bool",
+    "default": true,
+    "hint": "机器人会听懂自然表达；明确要求主页点赞时才会点赞。"
+  },
+  "like_trigger": {
+    "description": "点赞表达参考词",
+    "type": "string",
+    "default": "点赞",
+    "hint": "只是让机器人更容易理解你的常用说法，不是必须逐字匹配的命令。"
+  },
+  "like_times": {
+    "description": "默认点赞数量",
+    "type": "int",
+    "default": 1,
+    "hint": "没有在消息里指定数量时使用此值；单次上限由下面的设置决定。"
+  },
+  "like_cooldown_seconds": {
+    "description": "每人点赞冷却秒数",
+    "type": "int",
+    "default": 20,
+    "hint": "防止短时间重复触发，范围 1 到 3600 秒。"
+  },
+  "like_max_times": {
+    "description": "单次点赞数量上限",
+    "type": "int",
+    "default": 20,
+    "hint": "插件最多允许一次 50 个（普通号 10、SVIP 通常 20，更高会员可设到 50）；实际到账仍以 QQ 当天额度为准。"
+  },
+  "group_whitelist": {
+    "description": "趣味功能 QQ 群白名单",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "留空时所有 QQ 群可使用大狗语音和点赞；填写后仅限指定群。"
+  },
+  "bot_aliases": {
+    "description": "机器人称呼/唤醒词",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "可选；填写机器人在群里的常用称呼或昵称。群聊消息带到这些称呼时，主动回复会像 @ 一样优先判断是否接话，直接点赞口令也会自动识别开头称呼。"
+  },
+  "active_reply_enabled": {
+    "description": "启用模型判断主动回复",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，群友普通发言按概率抽样并由判断模型决定是否插话；明确 @ 或喊到称呼时每次都会先判断。"
+  },
+  "active_reply_provider_id": {
+    "description": "主动回复判断模型",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "选择 AstrBot 已绑定的模型；留空则使用当前会话绑定的模型。"
+  },
+  "active_reply_probability": {
+    "description": "普通群消息抽样概率百分比",
+    "type": "int",
+    "default": 30,
+    "hint": "默认 30%；仅影响未 @、未带唤醒词的群消息。0 表示不抽样，100 表示每条都调用判断模型。"
+  },
+  "active_reply_timeout_seconds": {
+    "description": "主动回复判断超时秒数",
+    "type": "int",
+    "default": 20,
+    "hint": "范围 3 到 60 秒；判断失败时普通消息跳过，明确唤醒消息仍走原回复流程。"
+  },
+  "active_reply_group_whitelist": {
+    "description": "主动回复 QQ 群白名单",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "留空时所有 QQ 群都可按概率触发；填写后只在指定群进行主动回复判断。"
+  },
+  "recognize_identity_enabled": {
+    "description": "启用聊天身份识别",
+    "type": "bool",
+    "default": true
+  },
+  "owner_qq": {
+    "description": "主人 QQ 号",
+    "type": "string",
+    "default": "",
+    "hint": "填写你的 QQ 号。主人身份跨群保持；群主和管理员身份仍按各自群聊判断，并与所有群管理权限联动。"
+  },
+  "recognize_group_roles": {
+    "description": "识别群主和管理员",
+    "type": "bool",
+    "default": true
+  },
+  "group_admin_enabled": {
+    "description": "启用身份联动群管理（禁言/撤回/踢人/改群昵称）",
+    "type": "bool",
+    "default": true,
+    "hint": "与身份识别联动：踢人仅限主人，禁言/解禁/撤回/改群昵称允许主人、本群群主和管理员；操作后按机器人当前人设自然回复。"
+  },
+  "group_admin_whitelist": {
+    "description": "群管理 QQ 群白名单",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "控制群管操作、加群审核与退群通知生效的群号；留空表示所有群，建议按需填写指定群号。"
+  },
+  "ban_default_minutes": {
+    "description": "默认禁言时长（分钟）",
+    "type": "int",
+    "default": 10,
+    "hint": "要求禁言但未指定时长时使用此值，默认 10 分钟。"
+  },
+  "ban_max_minutes": {
+    "description": "单次禁言时长上限（分钟）",
+    "type": "int",
+    "default": 1440,
+    "hint": "限制单次禁言的最长分钟数，默认 1440 分钟（1 天），最高 43200 分钟（30 天）。"
+  },
+  "leave_notify_enabled": {
+    "description": "启用主动退群通知",
+    "type": "bool",
+    "default": true,
+    "hint": "群管理白名单内的群有成员主动退群时，发送简洁的退群提示，不消耗模型调用。"
+  },
+  "join_review_enabled": {
+    "description": "启用自动审核加群申请",
+    "type": "bool",
+    "default": false,
+    "hint": "按下面的等级、黑名单、白词和黑词规则自动审核加群申请，稳定快速不消耗模型。"
+  },
+  "join_min_level": {
+    "description": "入群最低 QQ 等级",
+    "type": "int",
+    "default": 3,
+    "hint": "低于此等级的申请自动拒绝；填 0 表示不限制等级，隐藏等级时不自动拒。"
+  },
+  "join_accept_words": {
+    "description": "入群自动通过白词",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "验证消息命中任一白词时自动同意入群（忽略大小写）。"
+  },
+  "join_reject_words": {
+    "description": "入群自动拒绝黑词",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "验证消息命中任一黑词时自动拒绝入群（优先于白词）。"
+  },
+  "join_block_qqs": {
+    "description": "入群黑名单 QQ 号",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "列表里的 QQ 号申请加群时直接自动拒绝。"
+  },
+  "join_no_match_reject": {
+    "description": "未命中白词时自动驳回",
+    "type": "bool",
+    "default": false,
+    "hint": "关闭时未命中白词的申请转交人工审核；开启时自动拒绝。"
+  },
+  "join_notify_group": {
+    "description": "入群审核结果在群内通知",
+    "type": "bool",
+    "default": true,
+    "hint": "自动审核或待人工审核时在群内发送简洁提示。"
+  },
+  "ad_patrol_enabled": {
+    "description": "启用定时广告巡检（自动撤回/禁言）",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，每累计指定条数群消息触发一次模型识别（发外链或命中自定义立即触发词时立刻审核，图片一并送审）；机器人可自主撤回广告并决定禁言时长（严禁踢人），处理后用当前人设自然回复。"
+  },
+  "ad_patrol_interval": {
+    "description": "广告巡检触发间隔（消息条数）",
+    "type": "int",
+    "default": 5,
+    "hint": "默认每累计 5 条群聊消息触发一次巡检，范围 1 到 100。"
+  },
+  "ad_patrol_provider_id": {
+    "description": "广告巡检判断模型",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "留空时优先沿用主动回复判断模型，再回退当前群聊天模型；实际执行处理后仍用当前群主模型按原人设回复。"
+  },
+  "ad_patrol_max_ban_minutes": {
+    "description": "广告巡检自主禁言上限（分钟）",
+    "type": "int",
+    "default": 1440,
+    "hint": "机器人自主决定禁言时长不会超过此上限，默认 1440 分钟（1 天）。"
+  },
+  "ad_patrol_group_whitelist": {
+    "description": "广告巡检独立 QQ 群白名单",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "完全独立于群管理白名单；只在明确填入的 QQ 群里执行定时广告巡检，留空时不会对任何群触发。"
+  },
+  "ad_patrol_exempt_qqs": {
+    "description": "广告巡检免审核成员 QQ 白名单",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "主人、群主和管理员已自动豁免；可额外填写允许发公告的成员 QQ，避免误撤或误禁。"
+  },
+  "ad_patrol_allowed_sites": {
+    "description": "广告巡检白名单网站/允许提及的站点",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "填在这里的自家网站、域名或服务名会发给巡检判断模型明确放行，群友分享、推荐或提及这些网址不算外部广告。"
+  },
+  "ad_patrol_instant_trigger_keywords": {
+    "description": "广告巡检立即触发关键词",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "非豁免群友发言命中任一关键词时会立即触发广告审核（不等满轮数）。普通词自动忽略大小写和中间空格（例如填入 点com、点cn、点ai）；若以 re: 开头则按正则表达式匹配（例如 re:加[微vV]）。"
+  },
+  "ad_patrol_custom_rules": {
+    "description": "广告巡检自定义补充规则",
+    "type": "string",
+    "default": "",
+    "hint": "可选；填写本群额外的放行或拦截要求（例如哪些外链/口号算广告、哪些正常讨论要放过），留空使用默认规则。"
+  }
+}
