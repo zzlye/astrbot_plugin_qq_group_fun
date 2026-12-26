@@ -64,16 +64,120 @@ def _bounded_int(value, minimum: int, maximum: int, fallback: int) -> int:
 
 
 def has_summary_permission(identity: Identity, mode: str) -> bool:
-    """按配置的权限模式核验谁可以触发群聊总结。"""
+    """按配置的权限模式核验谁可以触发群聊总结（严格禁止普通群成员触发）。"""
     if not identity.verified or identity.scene != "group":
         return False
     m = str(mode or "admin").strip().lower()
     if m == "owner_only":
         return identity.is_owner
-    if m == "all_members":
-        return True
-    # 默认 admin 模式：固定主人、本群群主、本群管理员。
+    # 其余情况统一按 admin 处理：仅固定主人、本群群主和群管理员可用，普通成员严禁触发。
     return identity.is_owner or identity.group_role in ("owner", "admin")
+
+
+def _parse_cn_number(token: str) -> float | None:
+    """把常见中文数字或阿拉伯数字（如“半”“两”“1.5”“十二”）转成浮点数。"""
+    s = str(token or "").strip()
+    if not s:
+        return None
+    if s == "半":
+        return 0.5
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    digits = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    if s == "十":
+        return 10.0
+    if s.startswith("十"):
+        tail = digits.get(s[1:])
+        return float(10 + tail) if tail is not None else None
+    if s.endswith("十") and len(s) == 2 and s[0] in digits:
+        return float(digits[s[0]] * 10)
+    if "十" in s and len(s) == 3 and s[0] in digits and s[2] in digits:
+        return float(digits[s[0]] * 10 + digits[s[2]])
+    if s in digits:
+        return float(digits[s])
+    return None
+
+
+def parse_summary_time_window(
+    time_range: str, *, now_ts: float | None = None
+) -> tuple[int, int, str] | None:
+    """解析自然语言时间段为 (start_ts, end_ts, 可读标签)，支持今天/昨天/最近N小时/分钟/点到点。"""
+    raw = str(time_range or "").strip()
+    if not raw:
+        return None
+    now = float(now_ts) if now_ts is not None else time.time()
+    now_dt = datetime.fromtimestamp(now)
+    day_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    low = raw.lower()
+
+    # 1. 明确时钟区间，如「18:00-20:30」「14点到18点」「18点半到20点」「9:30至11:00」
+    m_clock = re.search(
+        r"(\d{1,2})\s*(?:[:：点时]\s*(\d{1,2}|半)?)?\s*(?:到|至|-|~|—)\s*(\d{1,2})\s*(?:[:：点时]\s*(\d{1,2}|半)?)?",
+        raw,
+    )
+    if m_clock and (":" in raw or "：" in raw or "点" in raw or "时" in raw or "-" in raw or "~" in raw or "到" in raw or "至" in raw):
+        h1 = int(m_clock.group(1))
+        min1 = 30 if m_clock.group(2) == "半" else int(m_clock.group(2) or 0)
+        h2 = int(m_clock.group(3))
+        min2 = 30 if m_clock.group(4) == "半" else int(m_clock.group(4) or 0)
+        if 0 <= h1 <= 23 and 0 <= min1 <= 59 and 0 <= h2 <= 24 and 0 <= min2 <= 59:
+            base_day = day_start - 86400 if "昨" in raw else day_start
+            s_ts = int(base_day + h1 * 3600 + min1 * 60)
+            e_ts = int(base_day + (86400 if h2 == 24 else h2 * 3600 + min2 * 60))
+            if e_ts <= s_ts:
+                e_ts = int(now)
+            prefix = "昨天 " if "昨" in raw else "今天 "
+            label = f"{prefix}{h1:02d}:{min1:02d}~{h2:02d}:{min2:02d}"
+            return s_ts, min(e_ts, int(now) if "昨" not in raw else e_ts), label
+
+    # 2. 相对时长，如「最近2小时」「近30分钟」「半小时」「过去1天」「2h」「45m」
+    m_rel = re.search(
+        r"(?:最近|近|过去|前)?\s*(半|\d+(?:\.\d+)?|[一二两三四五六七八九十]{1,3})\s*(?:个)?\s*(分钟|分|小时|时|天|(?:mins|min|hours|hour|hrs|hr|days|day|m|h|d)(?![a-z]))",
+        low,
+    )
+    if m_rel:
+        val = _parse_cn_number(m_rel.group(1))
+        unit = m_rel.group(2)
+        if val is not None and val > 0:
+            if unit in ("分钟", "分", "min", "mins", "m"):
+                delta = int(val * 60)
+                unit_cn = "分钟"
+            elif unit in ("天", "day", "days", "d"):
+                delta = int(val * 86400)
+                unit_cn = "天"
+            else:
+                delta = int(val * 3600)
+                unit_cn = "小时"
+            # 安全钳制在 5 分钟到 72 小时之间，防止无界翻页。
+            delta = max(300, min(72 * 3600, delta))
+            num_str = str(int(val)) if float(val).is_integer() else str(val)
+            return int(now - delta), int(now), f"最近{num_str}{unit_cn}"
+
+    # 3. 常见自然日期/时段词
+    if any(k in low for k in ("昨晚", "昨天晚上")):
+        return int(day_start - 6 * 3600), int(day_start), "昨晚"
+    if any(k in low for k in ("昨天", "昨日", "yesterday")):
+        return int(day_start - 86400), int(day_start), "昨天"
+    if any(k in low for k in ("今晚", "今天晚上", "晚上", "tonight")):
+        s_ts = int(day_start + 18 * 3600)
+        if s_ts >= int(now):
+            s_ts = int(day_start)
+        return s_ts, int(now), "今晚"
+    if any(k in low for k in ("下午", "afternoon")):
+        s_ts = int(day_start + 12 * 3600)
+        e_ts = min(int(now), int(day_start + 18.5 * 3600))
+        if s_ts >= int(now):
+            s_ts = int(day_start)
+            e_ts = int(now)
+        return s_ts, e_ts, "今天下午"
+    if any(k in low for k in ("上午", "今早", "早上", "早晨", "morning")):
+        return int(day_start), min(int(now), int(day_start + 12.5 * 3600)), "今天上午"
+    if any(k in low for k in ("今天", "今日", "当天", "today")):
+        return int(day_start), int(now), "今天"
+    return None
 
 
 def summary_group_allowed(group_id: str, config: dict) -> bool:
@@ -285,23 +389,29 @@ async def collect_group_history(
     *,
     bot_id: str,
     count: int,
+    start_ts: int = 0,
+    end_ts: int = 0,
+    window_label: str = "",
     fallback_recent: list | None = None,
     known_names: dict[str, str] | None = None,
 ) -> tuple[list[dict], dict]:
-    """拉取近期群聊历史并做本地统计（支持分页拉取，失败时平滑回退本地缓存）。"""
+    """拉取近期群聊历史并做本地统计（支持按条数或按时间段分页拉取，失败时回退本地缓存）。"""
     gid = normalize_qq(group_id)
     names = known_names if known_names is not None else {}
+    has_window = bool(start_ts > 0 and end_ts >= start_ts)
     target_count = _bounded_int(count, 10, 500, 100)
+    max_pages = 8 if has_window else 3
     raw_messages: list[dict] = []
     seen_ids: set[str] = set()
 
     if bot is not None and gid:
         seq = 0
-        for _ in range(3):
-            need = target_count - len(raw_messages)
-            if need <= 0:
+        for _ in range(max_pages):
+            if not has_window and len(raw_messages) >= target_count:
                 break
-            batch_size = min(need + 10, 150)
+            if has_window and len(raw_messages) >= max(target_count, 400):
+                break
+            batch_size = 120 if has_window else min(target_count - len(raw_messages) + 10, 150)
             try:
                 resp = await asyncio.wait_for(
                     bot.call_action(
@@ -325,6 +435,7 @@ async def collect_group_history(
 
             added_this_page = 0
             oldest_seq = None
+            oldest_time = None
             for msg in batch:
                 if not isinstance(msg, dict):
                     continue
@@ -336,6 +447,12 @@ async def collect_group_history(
                         oldest_seq = mseq_int
                 except (TypeError, ValueError):
                     pass
+                try:
+                    mts = int(msg.get("time") or 0)
+                    if mts > 0 and (oldest_time is None or mts < oldest_time):
+                        oldest_time = mts
+                except (TypeError, ValueError):
+                    pass
                 if mid and mid in seen_ids:
                     continue
                 if mid:
@@ -344,13 +461,25 @@ async def collect_group_history(
                 added_this_page += 1
             if added_this_page == 0 or oldest_seq is None or oldest_seq == seq or len(batch) < 15:
                 break
+            # 按时间段拉取时，翻到早于起始时间就立刻停止分页。
+            if has_window and oldest_time is not None and oldest_time < start_ts:
+                break
             seq = oldest_seq
 
     entries: list[dict] = []
     if raw_messages:
-        # 按时间正序整理，剔除机器人自身发言和空消息。
+        # 按时间正序整理，剔除机器人自身发言、空消息及时间窗口外消息。
         raw_messages.sort(key=lambda m: (int(m.get("time") or 0), int(m.get("message_id") or 0) if str(m.get("message_id") or "").isdigit() else 0))
-        for msg in raw_messages[-target_count:]:
+        filtered_raw = []
+        for msg in raw_messages:
+            try:
+                ts = int(msg.get("time") or 0)
+            except (TypeError, ValueError):
+                ts = 0
+            if has_window and ts > 0 and (ts < start_ts or ts > end_ts):
+                continue
+            filtered_raw.append(msg)
+        for msg in filtered_raw[-target_count:]:
             sender = msg.get("sender") if isinstance(msg.get("sender"), dict) else {}
             uid = normalize_qq(sender.get("user_id") or msg.get("user_id"))
             if not uid or (bot_id and uid == bot_id):
@@ -367,7 +496,7 @@ async def collect_group_history(
                 ts = 0
             tstr = datetime.fromtimestamp(ts).strftime("%H:%M") if ts > 0 else ""
             entries.append({"sender_qq": uid, "sender_name": disp, "text": text, "time": ts, "time_str": tstr})
-    elif fallback_recent:
+    elif fallback_recent and not has_window:
         for item in list(fallback_recent)[-target_count:]:
             if not getattr(item, "text", ""):
                 continue
@@ -391,7 +520,10 @@ async def collect_group_history(
     if valid_ts:
         start_s = datetime.fromtimestamp(min(valid_ts)).strftime("%m-%d %H:%M")
         end_s = datetime.fromtimestamp(max(valid_ts)).strftime("%H:%M")
-        time_range = f"{start_s} ~ {end_s}"
+        span = f"{start_s} ~ {end_s}"
+        time_range = f"{window_label} ({span})" if window_label else span
+    elif window_label:
+        time_range = window_label
     else:
         time_range = f"最近 {len(entries)} 条消息"
 

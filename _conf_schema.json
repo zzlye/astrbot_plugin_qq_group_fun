@@ -270,11 +270,11 @@
     "hint": "建议选择便宜快速的模型（如 DeepSeek），专门负责读取大量原始聊天记录并提炼总结，避免浪费主模型额度；留空时依次沿用广告巡检模型与主动回复模型。"
   },
   "summary_permission_mode": {
-    "description": "群聊总结权限模式（联动身份识别）",
+    "description": "群聊总结权限模式（联动身份识别，禁止普通成员）",
     "type": "string",
-    "options": ["admin", "owner_only", "all_members"],
+    "options": ["admin", "owner_only"],
     "default": "admin",
-    "hint": "admin=固定主人、本群群主和管理员可用；owner_only=仅固定主人可用；all_members=全员可用（受下方冷却限制）。"
+    "hint": "admin=仅固定主人、本群群主和管理员可用；owner_only=仅固定主人可用；普通群成员一律不允许触发。"
   },
   "summary_group_whitelist": {
     "description": "群聊总结 QQ 群白名单",

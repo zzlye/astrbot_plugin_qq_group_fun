@@ -46,6 +46,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema['ad_patrol_instant_trigger_keywords']['default'], [])
         self.assertTrue(schema['summary_enabled']['default'])
         self.assertEqual(schema['summary_permission_mode']['default'], 'admin')
+        self.assertEqual(schema['summary_permission_mode']['options'], ['admin', 'owner_only'])
         self.assertEqual(schema['summary_output_mode']['default'], 'card')
         self.assertEqual(schema['summary_image_api_url']['default'], '')
         self.assertEqual(schema['summary_image_api_key']['default'], '')

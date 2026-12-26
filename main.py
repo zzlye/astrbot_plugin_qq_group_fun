@@ -956,14 +956,18 @@ class QQGroupFunPlugin(Star):
         self,
         event: AstrMessageEvent,
         query: str = "",
+        full_list: bool = False,
+        page: int = 1,
     ) -> str:
-        """只读搜索当前 QQ 群成员在群状态与群身份（支持模糊匹配和本地筛查广告昵称，不额外调模型，不单独发消息）。
+        """只读搜索当前 QQ 群成员在群状态与群身份；支持模糊匹配、本地筛查广告昵称，以及固定主人明确要求时分页查看完整全群成员列表。
 
         Args:
-            query(string): 要找的人或筛查类型：支持“主人”“群主”“管理员”、成员昵称/群名片（支持模糊容错，如 aaaa 可匹配 AAA 开头）、QQ 号，或传“广告昵称”本地筛查全群疑似带广告/推广特征的普通成员；留空返回群成员概览。
+            query(string): 要找的人或筛查类型：支持“主人”“群主”“管理员”、成员昵称/群名片（支持模糊容错）、QQ 号，或传“广告昵称”本地筛查全群疑似带广告/推广特征的普通成员；留空返回群成员概览。
+            full_list(boolean): 仅当固定主人明确要求查看“整个群成员列表/全部成员名单”时传 true，默认 false；平时找人或筛查广告绝不要设为 true。
+            page(int): 查看完整群成员列表时的页码（每页最多500人，默认1）。
         """
         return await self._get_group_admin().execute_query_member(
-            event, query=query
+            event, query=query, full_list=full_list, page=page
         )
 
     @filter.llm_tool(name=GET_NOTICE_TOOL)
@@ -1003,16 +1007,18 @@ class QQGroupFunPlugin(Star):
         self,
         event: AstrMessageEvent,
         count: int = 0,
+        time_range: str = "",
         focus: str = "",
     ) -> str | None:
-        """总结当前 QQ 群近期聊天记录并生成群聊日报（强制身份核验，自动使用轻量模型提炼并按配置发长图/配图/文字后自然点评）。
+        """总结当前 QQ 群近期或指定时间段的聊天记录并生成群聊日报（严格身份核验：仅限主人、群主或管理员，禁止普通成员触发）。
 
         Args:
-            count(int): 要总结的最近消息条数，用户未说明时传0使用插件默认值（例如用户说“总结最近200条”则传200）。
+            count(int): 要总结的最近消息条数，用户未指定条数时传0使用默认值（例如“总结最近200条”传200）。
+            time_range(string): 可选；按时间段总结时填写自然时间表达，例如“今天”“昨天”“今晚”“下午”“上午”“最近2小时”“最近30分钟”“18:00-20:00”等；未指定时间段时留空。
             focus(string): 可选；用户特别想重点了解的关键词或话题（例如“游戏”“更新”），未指定时留空。
         """
         return await self._get_group_admin().execute_group_summary(
-            event, count=count, focus=focus
+            event, count=count, time_range=time_range, focus=focus
         )
 
     @filter.on_llm_response(priority=15000)
@@ -1206,9 +1212,10 @@ class QQGroupFunPlugin(Star):
             s_marker = "_qqfun_summary_hint_added"
             if not getattr(request, s_marker, False):
                 request.system_prompt = (request.system_prompt or "") + (
-                    "\nQQ 群聊总结规则：当用户明确要求总结本群近期/今天的聊天记录（如“总结下刚才聊了啥”“爬楼总结”“出个群聊日报”）时，"
+                    "\nQQ 群聊总结规则：当用户明确要求总结本群近期或指定时间段的聊天记录（如“总结下今天聊了啥”“总结最近2小时”“总结最近200条”“出个群聊日报”）时，"
                     "请直接调用 summarize_qq_group_chat 工具交由插件后台轻量模型拉取并整理，不要自己凭少量上下文硬总结；"
-                    "程序会自动核验身份权限与冷却，发完总结后再由你自然点评。"
+                    "提到时间范围（如今天、昨天、今晚、最近2小时、18:00-20:00）时填入 time_range，提到条数时填入 count。"
+                    "程序会自动核验身份权限（严格禁止普通成员触发）与冷却，发完总结后再由你自然点评。"
                 )
                 setattr(request, s_marker, True)
 
@@ -1219,6 +1226,7 @@ class QQGroupFunPlugin(Star):
                     "\nQQ 查群成员规则：当群友询问某人（如“你主人呢”“某某还在群里吗”“谁是群主/管理员”"
                     "或按名字确认某人身份）或需要排查全群疑似带广告的群昵称时，可调用只读搜索工具 query_qq_member"
                     "（支持模糊匹配，传“广告昵称”可在本地直接筛查全群疑似广告/外链/AAA营销昵称）；"
+                    "只有当固定主人明确要求“查看整个群成员列表/列出全群名单/看遍全部群员”时，才传 full_list=true（仅固定主人可用，平时切勿开启以节省上下文）。"
                     "不要凭猜测回答某人在不在群。该工具只返回查询结果、不会自己发消息，拿到结果后直接自然回复或继续调用群管工具即可。"
                 )
                 setattr(request, q_marker, True)

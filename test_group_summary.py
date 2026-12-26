@@ -21,6 +21,7 @@ from .group_summary import (
     generate_summary_image_via_api,
     has_summary_permission,
     parse_summary_payload,
+    parse_summary_time_window,
     render_summary_card_image,
 )
 from .identity import Identity
@@ -127,8 +128,40 @@ class GroupSummaryStaticTests(unittest.TestCase):
         self.assertTrue(has_summary_permission(owner_id, "owner_only"))
         self.assertFalse(has_summary_permission(admin_id, "owner_only"))
 
-        self.assertTrue(has_summary_permission(member_id, "all_members"))
-        self.assertFalse(has_summary_permission(unverified, "all_members"))
+        # 即使误填其他模式名，也严格禁止普通群成员触发
+        self.assertFalse(has_summary_permission(member_id, "all_members"))
+        self.assertFalse(has_summary_permission(unverified, "admin"))
+
+    def test_parse_summary_time_window_variants(self):
+        # 固定基准时间：2026-12-26 21:00:00 本地时间
+        from datetime import datetime
+        now_dt = datetime(2026, 12, 26, 21, 0, 0)
+        now_ts = now_dt.timestamp()
+
+        s_today, e_today, lbl_today = parse_summary_time_window("今天", now_ts=now_ts)
+        self.assertEqual(lbl_today, "今天")
+        self.assertEqual(e_today - s_today, 21 * 3600)
+
+        s_2h, e_2h, lbl_2h = parse_summary_time_window("最近2小时", now_ts=now_ts)
+        self.assertEqual(lbl_2h, "最近2小时")
+        self.assertEqual(e_2h - s_2h, 7200)
+
+        s_30m, e_30m, lbl_30m = parse_summary_time_window("30分钟", now_ts=now_ts)
+        self.assertEqual(lbl_30m, "最近30分钟")
+        self.assertEqual(e_30m - s_30m, 1800)
+
+        s_half, e_half, _ = parse_summary_time_window("半小时", now_ts=now_ts)
+        self.assertEqual(e_half - s_half, 1800)
+
+        s_clk, e_clk, lbl_clk = parse_summary_time_window("18:00-20:00", now_ts=now_ts)
+        self.assertIn("18:00~20:00", lbl_clk)
+        self.assertEqual(e_clk - s_clk, 7200)
+
+        s_yest, e_yest, lbl_yest = parse_summary_time_window("昨天", now_ts=now_ts)
+        self.assertEqual(lbl_yest, "昨天")
+        self.assertEqual(e_yest - s_yest, 86400)
+
+        self.assertIsNone(parse_summary_time_window("", now_ts=now_ts))
 
     def test_markdown_regex_beautify_and_payload_parsing(self):
         noisy = "### **今日总结**\n- **联机约战**：今晚`8点半`开打\n---\n• 记得更新"
@@ -364,6 +397,79 @@ class GroupSummaryFlowTests(unittest.IsolatedAsyncioTestCase):
         req = SimpleNamespace(system_prompt="原人设", func_tool=shared)
         await plugin.prepare_fun_tools(ev_member, req)
         self.assertIsNone(req.func_tool.get_tool(SUMMARY_TOOL))
+
+    async def test_time_window_filtering_and_owner_only_full_member_list(self):
+        # 1. 按时间段过滤：只保留窗口内的 3 条消息，过滤掉早于起始时间的消息
+        now_ts = int(__import__("time").time())
+        timed_history = {
+            "messages": [
+                {"message_id": 3001, "time": now_ts - 10 * 3600, "sender": {"user_id": int(MEMBER), "nickname": "早班甲"}, "message": [{"type": "text", "data": {"text": "十小时前的旧消息不应入榜"}}]},
+                {"message_id": 3002, "time": now_ts - 1800, "sender": {"user_id": int(MEMBER), "nickname": "阿明"}, "message": [{"type": "text", "data": {"text": "半小时前聊了超分"}}]},
+                {"message_id": 3003, "time": now_ts - 900, "sender": {"user_id": int(ADMIN), "nickname": "管理B"}, "message": [{"type": "text", "data": {"text": "十五分钟前约打游戏"}}]},
+                {"message_id": 3004, "time": now_ts - 300, "sender": {"user_id": int(OWNER), "nickname": "群主"}, "message": [{"type": "text", "data": {"text": "五分钟前通知更新"}}]},
+            ]
+        }
+        members = [
+            {"user_id": int(OWNER), "nickname": "群主大大", "card": "本群主人", "role": "owner"},
+            {"user_id": int(ADMIN), "nickname": "管理员A", "card": "", "role": "admin"},
+        ] + [
+            {"user_id": 200010000 + i, "nickname": f"群友_{i}", "card": "", "role": "member"}
+            for i in range(1, 26)
+        ]
+
+        def fake_action(action, **kw):
+            if action == "get_group_msg_history":
+                return timed_history
+            if action == "get_group_member_list":
+                return members
+            return {"status": "ok"}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        summary_provider = SimpleNamespace(
+            text_chat=AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text='{"title": "近两小时速览", "overview": "聊了超分、游戏和更新。", "topics": [{"name": "近期话题", "summary": "讨论紧凑。", "participants": ["阿明"]}], "highlights": []}'
+                )
+            )
+        )
+        ctx = SimpleNamespace(
+            get_provider_by_id=lambda pid: summary_provider,
+            get_using_provider_async=AsyncMock(return_value=None),
+            persona_mgr=None,
+        )
+        plugin = make_plugin({"summary_output_mode": "text"}, context=ctx)
+        ev_owner = make_group_event([Plain("总结最近2小时聊了啥")], sender=OWNER, role="owner", bot=bot, with_send=True)
+        await plugin.summarize_qq_group_chat(ev_owner, time_range="最近2小时")
+        self.assertEqual(ev_owner.get_extra(ADMIN_RESULT_KEY), ("summary", "success"))
+        sent_to_deepseek = summary_provider.text_chat.await_args.kwargs["prompt"]
+        self.assertIn("半小时前聊了超分", sent_to_deepseek)
+        self.assertNotIn("十小时前的旧消息不应入榜", sent_to_deepseek)
+        self.assertIn("最近2小时", ev_owner.get_extra("_qqfun_summary_output")["stats"]["time_range"])
+
+        # 2. 完整群成员列表：普通成员与普通管理员全部被拒；仅固定主人明确要求时返回完整分页名单
+        ev_member_list = make_group_event([Plain("查看全群名单")], sender=MEMBER, role="member", bot=bot)
+        res_m = await plugin.query_qq_member(ev_member_list, query="全群名单", full_list=True)
+        self.assertIn("权限不足", res_m)
+        self.assertNotIn("群友_1", res_m)
+
+        ev_admin_list = make_group_event([Plain("查看全群名单")], sender=ADMIN, role="admin", bot=bot)
+        res_a = await plugin.query_qq_member(ev_admin_list, query="全部成员", full_list=True)
+        self.assertIn("权限不足", res_a)
+
+        ev_owner_list = make_group_event([Plain("把整个群成员列表查一下")], sender=OWNER, role="owner", bot=bot)
+        res_o = await plugin.query_qq_member(ev_owner_list, full_list=True, page=1)
+        self.assertIn("共 27 人", res_o)
+        self.assertIn("本群主人/群主大大", res_o)
+        self.assertIn("群友_25", res_o)
+        self.assertIn("不可信普通文本", res_o)
+
+        # 验证支持按 page_size 分页
+        res_p1 = await plugin.group_admin.execute_query_member(ev_owner_list, full_list=True, page=1, page_size=20)
+        res_p2 = await plugin.group_admin.execute_query_member(ev_owner_list, full_list=True, page=2, page_size=20)
+        self.assertIn("第 1/2 页", res_p1)
+        self.assertIn("page=2", res_p1)
+        self.assertIn("第 2/2 页", res_p2)
+        self.assertIn("群友_25", res_p2)
 
 
 if __name__ == "__main__":
