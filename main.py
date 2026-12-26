@@ -10,7 +10,7 @@ import time
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import At, Plain, Record, Reply
+from astrbot.api.message_components import At, Face, Plain, Record, Reply
 from astrbot.api.star import Star
 from astrbot.core.agent.message import TextPart
 
@@ -19,9 +19,11 @@ from .group_admin import (
     ADMIN_TOOLS,
     BAN_TOOL,
     DELIVERED_REPLY_KEY,
+    GET_NOTICE_TOOL,
     KICK_TOOL,
     QUERY_MEMBER_TOOL,
     RECALL_TOOL,
+    SEND_NOTICE_TOOL,
     SET_CARD_TOOL,
     GroupAdminService,
     admin_group_allowed,
@@ -31,6 +33,12 @@ from .group_admin import (
     normalize_word_list,
 )
 from .identity import apply_member_info, identify, normalize_qq, render_identity
+from .qq_faces import (
+    build_qq_face_prompt,
+    has_qq_face_tag,
+    parse_qq_face_segments,
+    strip_qq_face_tags,
+)
 
 
 AUDIO = Path(__file__).parent / "audio"
@@ -832,6 +840,8 @@ class QQGroupFunPlugin(Star):
         admin = self._get_group_admin()
         gid = normalize_qq(event.get_group_id())
         recent_ctx = self._recent_group_context(event) or admin.format_recent_messages(gid)
+        face_on = bool(self.config.get("qq_face_enabled", True))
+        face_max = _bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
         reply = await compose_natural_action_reply(
             getattr(self, "context", None),
             event,
@@ -848,9 +858,13 @@ class QQGroupFunPlugin(Star):
             timeout_seconds=_bounded_int(
                 self.config.get("active_reply_timeout_seconds", 20), 5, 60, 25
             ),
+            qq_face_enabled=face_on,
+            qq_face_max=face_max,
         )
         reply, _ = _remove_unverified_like_claims(reply, status)
-        await deliver_action_reply(event, reply)
+        await deliver_action_reply(
+            event, reply, qq_face_enabled=face_on, qq_face_max=face_max
+        )
         return None
 
     @filter.llm_tool(name=BAN_TOOL)
@@ -950,6 +964,38 @@ class QQGroupFunPlugin(Star):
             event, query=query
         )
 
+    @filter.llm_tool(name=GET_NOTICE_TOOL)
+    async def get_qq_group_notice(
+        self,
+        event: AstrMessageEvent,
+        limit: int = 3,
+    ) -> str:
+        """只读查看当前 QQ 群的群公告列表（按发布时间从新到旧排序，不额外调模型，不单独发消息）。
+
+        Args:
+            limit(int): 要查看的最新群公告条数（1到10），默认3。
+        """
+        return await self._get_group_admin().execute_get_group_notice(
+            event, limit=limit
+        )
+
+    @filter.llm_tool(name=SEND_NOTICE_TOOL)
+    async def send_qq_group_notice(
+        self,
+        event: AstrMessageEvent,
+        content: str = "",
+        pinned: bool = False,
+    ) -> str | None:
+        """在当前 QQ 群发布新群公告（强制身份核验：仅主人、本群群主或群管理员可用；发布后自然回复）。
+
+        Args:
+            content(string): 要发布的群公告正文内容（不能为空）。
+            pinned(boolean): 是否置顶该群公告，默认 false。
+        """
+        return await self._get_group_admin().execute_send_group_notice(
+            event, content=content, pinned=pinned
+        )
+
     @filter.on_llm_response(priority=15000)
     async def prevent_unverified_like_claims(self, event, response):
         """在发送前删掉没有 QQ 点赞接口结果支撑的状态话术。"""
@@ -991,6 +1037,39 @@ class QQGroupFunPlugin(Star):
                 output.append(part)
         result.chain = output
         logger.warning("[Q群趣味插件] 已在发送前拦截未核实的点赞状态话术")
+
+    @filter.on_decorating_result(priority=-25000)
+    async def render_qq_faces_in_result(self, event):
+        """在最终发送前将回复里的 [QQ表情:名称] 转为 QQ 原生 Face 组件（覆盖群聊与私聊，晚于草稿拦截插件执行）。"""
+        if event.get_platform_name() != "aiocqhttp":
+            return
+        result = event.get_result()
+        if result is None or not result.is_llm_result():
+            return
+        pieces = list(result.chain)
+        if not any(isinstance(part, Plain) and has_qq_face_tag(part.text) for part in pieces):
+            return
+
+        face_on = bool(self.config.get("qq_face_enabled", True))
+        face_max = _bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
+        used_faces = sum(1 for part in pieces if isinstance(part, Face))
+        new_chain = []
+        for part in pieces:
+            if isinstance(part, Plain) and has_qq_face_tag(part.text):
+                if face_on:
+                    segs, added = parse_qq_face_segments(
+                        part.text, max_faces=face_max, existing_faces=used_faces
+                    )
+                    used_faces += added
+                    new_chain.extend(segs)
+                else:
+                    cleaned = strip_qq_face_tags(part.text)
+                    if cleaned:
+                        new_chain.append(Plain(cleaned))
+            else:
+                new_chain.append(part)
+        if new_chain:
+            result.chain = new_chain
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=sys.maxsize)
     @filter.custom_filter(ExplicitLikeTrigger, priority=sys.maxsize)
@@ -1036,6 +1115,11 @@ class QQGroupFunPlugin(Star):
                 or like_available
             )
         )
+        notice_read_available = (
+            bool(self.config.get("group_notice_enabled", True))
+            and is_qq
+            and bool(gid)
+        )
 
         to_remove = []
         if tools.get_tool(LIKE_TOOL) and not like_available:
@@ -1046,6 +1130,8 @@ class QQGroupFunPlugin(Star):
                     to_remove.append(name)
         if tools.get_tool(QUERY_MEMBER_TOOL) and not query_available:
             to_remove.append(QUERY_MEMBER_TOOL)
+        if tools.get_tool(GET_NOTICE_TOOL) and not notice_read_available:
+            to_remove.append(GET_NOTICE_TOOL)
         if to_remove:
             request.func_tool = copy(tools)
             for name in to_remove:
@@ -1069,15 +1155,25 @@ class QQGroupFunPlugin(Star):
             admin_marker = "_qqfun_group_admin_hint_added"
             if not getattr(request, admin_marker, False):
                 request.system_prompt = (request.system_prompt or "") + (
-                    "\nQQ 群管理规则：只有当用户明确要求禁言、解禁、撤回消息、踢人或修改成员群昵称时，才调用对应的"
-                    " ban_qq_member / recall_qq_message / kick_qq_member / set_qq_group_card 工具；普通玩笑或吐槽不要随意执行。"
+                    "\nQQ 群管理规则：只有当用户明确要求禁言、解禁、撤回消息、踢人、修改成员群昵称或发布新群公告时，才调用对应的"
+                    " ban_qq_member / recall_qq_message / kick_qq_member / set_qq_group_card / send_qq_group_notice 工具；普通玩笑或吐槽不要随意执行。"
                     "不需要用户必须 @ 或引用：你可以直接结合聊天上下文、AstrBot 群聊记录与近期群友参考，"
                     "把识别到的目标 QQ 号或群昵称/群名片填入 target_qq 或 target_name，"
                     "程序会自动核对群成员列表与重名歧义并执行权限与目标保护检查"
-                    "（踢人仅限固定主人，禁言/解禁/撤回/改群昵称仅限主人、群主和管理员；禁止禁言或踢出主人、群主、管理员或自己）。"
+                    "（踢人仅限固定主人，禁言/解禁/撤回/改群昵称/发群公告仅限主人、群主和管理员；禁止禁言或踢出主人、群主、管理员或自己）。"
                     "每种群管工具在一轮消息中最多调用一次，不要在没调用或失败时声称已经执行。"
                 )
                 setattr(request, admin_marker, True)
+
+        if notice_read_available and request.func_tool.get_tool(GET_NOTICE_TOOL):
+            n_marker = "_qqfun_get_notice_hint_added"
+            if not getattr(request, n_marker, False):
+                request.system_prompt = (request.system_prompt or "") + (
+                    "\nQQ 群公告规则：当群友询问群公告、群规、群内最新通知或公告里的链接/说明时，"
+                    "调用只读工具 get_qq_group_notice 实时查看本群最新群公告再回答，不要凭空编造公告内容。"
+                    "该工具只返回公告结果、不会单独发消息。"
+                )
+                setattr(request, n_marker, True)
 
         if query_available and request.func_tool.get_tool(QUERY_MEMBER_TOOL):
             q_marker = "_qqfun_query_member_hint_added"
@@ -1113,6 +1209,22 @@ class QQGroupFunPlugin(Star):
                     part = TextPart(text=hint)
                     extra_parts.append(part)
                     request._qqfun_recent_speakers_part = part
+
+        # 若开启了“自动附带最新 1 条群公告摘要”，按 5 分钟缓存追加到 extra_user_content_parts（不污染系统提示缓存）。
+        if notice_read_available and self.config.get("group_notice_auto_inject", False):
+            extra_parts = getattr(request, "extra_user_content_parts", None)
+            if isinstance(extra_parts, list):
+                prev_notice_part = getattr(request, "_qqfun_latest_notice_part", None)
+                if prev_notice_part is not None and prev_notice_part in extra_parts:
+                    extra_parts.remove(prev_notice_part)
+                request._qqfun_latest_notice_part = None
+                notice_hint = await self._get_group_admin().format_latest_notice_hint(
+                    getattr(event, "bot", None), gid
+                )
+                if notice_hint:
+                    npart = TextPart(text=notice_hint)
+                    extra_parts.append(npart)
+                    request._qqfun_latest_notice_part = npart
 
     @filter.on_llm_request(priority=4800)
     @keep_system_identity
@@ -1159,6 +1271,20 @@ class QQGroupFunPlugin(Star):
             "别对不同群友复读同一句式，优先回应当前发言者刚说的内容。"
             "不确定谁在说话或具体指谁时不要猜。"
         )
+        setattr(request, marker, True)
+
+    @filter.on_llm_request(priority=4400)
+    async def attach_qq_face_hint(self, event: AstrMessageEvent, request):
+        """在 QQ 群聊与私聊中注入克制自然的 QQ 原生表情使用指引（静态提示，不破坏提示词缓存）。"""
+        if event.get_platform_name() != "aiocqhttp":
+            return
+        if not self.config.get("qq_face_enabled", True):
+            return
+        marker = "_qqfun_face_hint_added"
+        if getattr(request, marker, False):
+            return
+        face_max = _bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
+        request.system_prompt = (request.system_prompt or "") + build_qq_face_prompt(face_max)
         setattr(request, marker, True)
 
     @filter.on_llm_request(priority=-20000)

@@ -5,6 +5,18 @@
     "default": false,
     "hint": "开启后，在允许的群里发送“大狗大狗”会随机发一条内置语音；默认关闭，按需开启。"
   },
+  "qq_face_enabled": {
+    "description": "启用自然发送 QQ 原生表情",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，机器人在群聊、私聊及动作自然回复中可按语境克制地附带 QQ 自带小黄脸表情，不堆砌刷屏。"
+  },
+  "qq_face_max_per_reply": {
+    "description": "单条回复最多附带 QQ 表情数",
+    "type": "int",
+    "default": 2,
+    "hint": "限制每条消息最多转换成几个 QQ 原生表情（范围 1 到 5，默认 2 个），超出部分自动忽略，保持自然克制。"
+  },
   "homepage_like_enabled": {
     "description": "启用主页点赞",
     "type": "bool",
@@ -97,18 +109,30 @@
     "type": "bool",
     "default": true
   },
-  "group_admin_enabled": {
-    "description": "启用身份联动群管理（禁言/撤回/踢人/改群昵称）",
+  "group_notice_enabled": {
+    "description": "启用查看群公告",
     "type": "bool",
     "default": true,
-    "hint": "与身份识别联动：踢人仅限主人，禁言/解禁/撤回/改群昵称允许主人、本群群主和管理员；操作后按机器人当前人设自然回复。"
+    "hint": "开启后，群友询问群公告、群规或通知时，机器人会按需实时查看本群最新群公告，不额外消耗模型调用。"
+  },
+  "group_notice_auto_inject": {
+    "description": "自动附带最新 1 条群公告摘要",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭更省开销；开启后每轮群聊都会自动参考本群最新 1 条群公告摘要，无需专门提及“群公告”二字。"
+  },
+  "group_admin_enabled": {
+    "description": "启用身份联动群管理（禁言/撤回/踢人/改群昵称/发群公告）",
+    "type": "bool",
+    "default": true,
+    "hint": "与身份识别联动：踢人仅限主人，禁言/解禁/撤回/改群昵称/发群公告允许主人、本群群主和管理员；操作后按机器人当前人设自然回复。"
   },
   "group_admin_whitelist": {
     "description": "群管理 QQ 群白名单",
     "type": "list",
     "items": {"type": "string"},
     "default": [],
-    "hint": "控制群管操作、加群审核与退群通知生效的群号；留空表示所有群，建议按需填写指定群号。"
+    "hint": "控制群管操作、发布群公告、加群审核与退群通知生效的群号；留空表示所有群，建议按需填写指定群号。"
   },
   "ban_default_minutes": {
     "description": "默认禁言时长（分钟）",

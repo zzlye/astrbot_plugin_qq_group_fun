@@ -37,6 +37,10 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         schema_path = Path(__file__).parent / '_conf_schema.json'
         schema = json.loads(schema_path.read_text(encoding='utf-8'))
         self.assertFalse(schema['dog_voice_enabled']['default'])
+        self.assertTrue(schema['qq_face_enabled']['default'])
+        self.assertEqual(schema['qq_face_max_per_reply']['default'], 2)
+        self.assertTrue(schema['group_notice_enabled']['default'])
+        self.assertFalse(schema['group_notice_auto_inject']['default'])
         self.assertEqual(schema['owner_qq']['default'], '')
         self.assertEqual(schema['bot_aliases']['default'], [])
         self.assertEqual(schema['ad_patrol_instant_trigger_keywords']['default'], [])
