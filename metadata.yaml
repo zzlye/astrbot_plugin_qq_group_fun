@@ -1,7 +1,7 @@
 name: astrbot_plugin_qq_group_fun
 display_name: Q群趣味插件
-desc: 集 QQ 群自然主动回复、QQ 原生小黄脸表情、主页点赞、大狗语音、聊天身份识别、群成员查找、群公告查看与发布及身份联动群管理（禁言、撤回、踢人、改群昵称、加群自动审核、退群通知、多模态与自定义词秒触发广告巡检）于一体。
-version: v1.1.1
+desc: 集 QQ 群自然主动回复、QQ 原生小黄脸表情、主页点赞、大狗语音、聊天身份识别、群成员查找、群公告查看与发布、群聊日报总结（长图/自填生图/纯文字）及身份联动群管理（禁言、撤回、踢人、改群昵称、加群自动审核、退群通知、多模态与自定义词秒触发广告巡检）于一体。
+version: v1.2.0
 author: zzlye
 repo: https://github.com/zzlye/astrbot_plugin_qq_group_fun
 astrbot_version: ">=4.29.0"

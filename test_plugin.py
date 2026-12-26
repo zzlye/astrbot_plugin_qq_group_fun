@@ -44,6 +44,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema['owner_qq']['default'], '')
         self.assertEqual(schema['bot_aliases']['default'], [])
         self.assertEqual(schema['ad_patrol_instant_trigger_keywords']['default'], [])
+        self.assertTrue(schema['summary_enabled']['default'])
+        self.assertEqual(schema['summary_permission_mode']['default'], 'admin')
+        self.assertEqual(schema['summary_output_mode']['default'], 'card')
+        self.assertEqual(schema['summary_image_api_url']['default'], '')
+        self.assertEqual(schema['summary_image_api_key']['default'], '')
 
     async def test_request_contents_and_event_unchanged(self):
         event = make_event(OWNER)

@@ -2,6 +2,7 @@
 
 import asyncio
 from copy import copy
+import os
 from pathlib import Path
 import random
 import re
@@ -32,6 +33,7 @@ from .group_admin import (
     extract_action_error_text,
     normalize_word_list,
 )
+from .group_summary import SUMMARY_TOOL, summary_group_allowed
 from .identity import apply_member_info, identify, normalize_qq, render_identity
 from .qq_faces import (
     build_qq_face_prompt,
@@ -996,6 +998,23 @@ class QQGroupFunPlugin(Star):
             event, content=content, pinned=pinned
         )
 
+    @filter.llm_tool(name=SUMMARY_TOOL)
+    async def summarize_qq_group_chat(
+        self,
+        event: AstrMessageEvent,
+        count: int = 0,
+        focus: str = "",
+    ) -> str | None:
+        """总结当前 QQ 群近期聊天记录并生成群聊日报（强制身份核验，自动使用轻量模型提炼并按配置发长图/配图/文字后自然点评）。
+
+        Args:
+            count(int): 要总结的最近消息条数，用户未说明时传0使用插件默认值（例如用户说“总结最近200条”则传200）。
+            focus(string): 可选；用户特别想重点了解的关键词或话题（例如“游戏”“更新”），未指定时留空。
+        """
+        return await self._get_group_admin().execute_group_summary(
+            event, count=count, focus=focus
+        )
+
     @filter.on_llm_response(priority=15000)
     async def prevent_unverified_like_claims(self, event, response):
         """在发送前删掉没有 QQ 点赞接口结果支撑的状态话术。"""
@@ -1120,6 +1139,12 @@ class QQGroupFunPlugin(Star):
             and is_qq
             and bool(gid)
         )
+        summary_available = (
+            bool(self.config.get("summary_enabled", True))
+            and is_qq
+            and bool(gid)
+            and summary_group_allowed(gid, self.config)
+        )
 
         to_remove = []
         if tools.get_tool(LIKE_TOOL) and not like_available:
@@ -1132,6 +1157,8 @@ class QQGroupFunPlugin(Star):
             to_remove.append(QUERY_MEMBER_TOOL)
         if tools.get_tool(GET_NOTICE_TOOL) and not notice_read_available:
             to_remove.append(GET_NOTICE_TOOL)
+        if tools.get_tool(SUMMARY_TOOL) and not summary_available:
+            to_remove.append(SUMMARY_TOOL)
         if to_remove:
             request.func_tool = copy(tools)
             for name in to_remove:
@@ -1174,6 +1201,16 @@ class QQGroupFunPlugin(Star):
                     "该工具只返回公告结果、不会单独发消息。"
                 )
                 setattr(request, n_marker, True)
+
+        if summary_available and request.func_tool.get_tool(SUMMARY_TOOL):
+            s_marker = "_qqfun_summary_hint_added"
+            if not getattr(request, s_marker, False):
+                request.system_prompt = (request.system_prompt or "") + (
+                    "\nQQ 群聊总结规则：当用户明确要求总结本群近期/今天的聊天记录（如“总结下刚才聊了啥”“爬楼总结”“出个群聊日报”）时，"
+                    "请直接调用 summarize_qq_group_chat 工具交由插件后台轻量模型拉取并整理，不要自己凭少量上下文硬总结；"
+                    "程序会自动核验身份权限与冷却，发完总结后再由你自然点评。"
+                )
+                setattr(request, s_marker, True)
 
         if query_available and request.func_tool.get_tool(QUERY_MEMBER_TOOL):
             q_marker = "_qqfun_query_member_hint_added"

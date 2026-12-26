@@ -255,5 +255,88 @@
     "type": "string",
     "default": "",
     "hint": "可选；填写本群额外的放行或拦截要求（例如哪些外链/口号算广告、哪些正常讨论要放过），留空使用默认规则。"
+  },
+  "summary_enabled": {
+    "description": "启用群聊总结",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，有权限的成员说“总结下今天聊了啥/爬楼总结”时，会用轻量模型整理近期群聊记录并按下方模式发出，再由主模型自然点评。"
+  },
+  "summary_provider_id": {
+    "description": "群聊总结专用模型",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "建议选择便宜快速的模型（如 DeepSeek），专门负责读取大量原始聊天记录并提炼总结，避免浪费主模型额度；留空时依次沿用广告巡检模型与主动回复模型。"
+  },
+  "summary_permission_mode": {
+    "description": "群聊总结权限模式（联动身份识别）",
+    "type": "string",
+    "options": ["admin", "owner_only", "all_members"],
+    "default": "admin",
+    "hint": "admin=固定主人、本群群主和管理员可用；owner_only=仅固定主人可用；all_members=全员可用（受下方冷却限制）。"
+  },
+  "summary_group_whitelist": {
+    "description": "群聊总结 QQ 群白名单",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "留空表示所有群都可使用（仍受上方权限模式限制）；填写群号后仅在指定群开放群聊总结。"
+  },
+  "summary_default_count": {
+    "description": "群聊总结默认拉取消息条数",
+    "type": "int",
+    "default": 100,
+    "hint": "未指定条数时默认拉取最近多少条群聊记录（范围 20 到 300，默认 100 条）。"
+  },
+  "summary_max_count": {
+    "description": "群聊总结单次最多拉取条数",
+    "type": "int",
+    "default": 250,
+    "hint": "限制单次最多拉取的群消息上限（范围 30 到 500，默认 250 条），防止超长上下文消耗过多额度。"
+  },
+  "summary_cooldown_seconds": {
+    "description": "群聊总结冷却秒数",
+    "type": "int",
+    "default": 180,
+    "hint": "同一 QQ 群两次总结之间的最小间隔秒数（0 到 3600，默认 180 秒）；固定主人不受冷却限制。"
+  },
+  "summary_output_mode": {
+    "description": "群聊总结展示模式",
+    "type": "string",
+    "options": ["card", "api_image", "text"],
+    "default": "card",
+    "hint": "card=本地排版渲染高清群聊日报长图（零额外生图费、汉字清晰）；api_image=调用下方自填生图 API 生成插画配图并附美化文字总结；text=纯文字美化排版。"
+  },
+  "summary_image_api_url": {
+    "description": "群聊总结自填生图 API 地址",
+    "type": "string",
+    "default": "",
+    "hint": "仅 api_image 模式生效，不依赖其他生图插件。填接口根地址（如 https://api.example.com/v1）或完整路径（.../v1/images/generations 或 .../v1/chat/completions）。"
+  },
+  "summary_image_api_key": {
+    "description": "群聊总结自填生图 API Key",
+    "type": "string",
+    "default": "",
+    "hint": "仅 api_image 模式生效；留空或请求失败时自动降级为本地日报长图或纯文字。"
+  },
+  "summary_image_model": {
+    "description": "群聊总结自填生图模型名",
+    "type": "string",
+    "default": "",
+    "hint": "仅 api_image 模式生效，例如 gpt-image-1、dall-e-3 或支持出图的中转模型名。"
+  },
+  "summary_image_api_style": {
+    "description": "自填生图接口格式",
+    "type": "string",
+    "options": ["auto", "openai_images", "openai_chat"],
+    "default": "auto",
+    "hint": "auto 会根据填写的地址自动识别（以 /chat/completions 结尾按聊天出图调用，否则按标准生图接口调用）。"
+  },
+  "summary_image_size": {
+    "description": "自填生图尺寸",
+    "type": "string",
+    "default": "1024x1024",
+    "hint": "仅标准生图接口生效，例如 1024x1024、1024x1536。"
   }
 }
