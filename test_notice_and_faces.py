@@ -102,7 +102,7 @@ class NoticeAndFaceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             req = SimpleNamespace(system_prompt="原人设")
             await plugin.attach_qq_face_hint(ev, req)
             await plugin.attach_qq_face_hint(ev, req)
-            self.assertEqual(req.system_prompt.count("QQ 原生表情使用习惯"), 1)
+            self.assertEqual(req.system_prompt.count("QQ 原生表情能力说明"), 1)
 
             # 渲染阶段把文本里的 [QQ表情:...] 转为真正 Face 组件并受上限约束
             fake_result = SimpleNamespace(
