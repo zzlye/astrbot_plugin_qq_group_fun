@@ -539,6 +539,10 @@ async def collect_group_history(
             if has_window and ts > 0 and (ts < start_ts or ts > end_ts):
                 continue
             filtered_raw.append(msg)
+        # 仅使用本群内的昵称/名片映射，绝不把其他群的群名片串进来，也不把回退称呼污染到全局缓存。
+        group_names: dict[str, str] = {
+            k: v for k, v in members_map.items() if k and str(v or "").strip() and str(v).strip() != k
+        }
         selected_raw = filtered_raw if full_window_mode else filtered_raw[-target_count:]
         for msg in selected_raw:
             sender = msg.get("sender") if isinstance(msg.get("sender"), dict) else {}
@@ -548,16 +552,15 @@ async def collect_group_history(
             raw_card = str(sender.get("card") or "").strip()
             raw_nick = str(sender.get("nickname") or "").strip()
             mem_name = str(members_map.get(uid) or "").strip()
-            cached_name = str(names.get(uid) or "").strip()
-            if cached_name == uid:
-                cached_name = ""
-            disp = raw_card or raw_nick or mem_name or cached_name
-            if not disp:
-                disp = "群主" if (owner_norm and uid == owner_norm) else uid
-            disp = re.sub(r"[\r\n\t]+", " ", disp)[:24] or uid
-            if disp != uid:
-                names[uid] = disp
-            text = _extract_history_message_text(msg, names)
+            real_name = raw_card or raw_nick or mem_name
+            if real_name:
+                disp = re.sub(r"[\r\n\t]+", " ", real_name)[:24] or uid
+                group_names[uid] = disp
+            else:
+                # 空白昵称保持中立显示，不赋予“群主/主人/管理员”等身份头衔，避免跨群错认身份。
+                tail = uid[-4:] if len(uid) >= 4 else uid
+                disp = f"群友({tail})"
+            text = _extract_history_message_text(msg, group_names)
             if not text:
                 continue
             ts = _safe_int(msg.get("time"), 0)
@@ -671,8 +674,11 @@ def _load_cjk_font(size: int, *, bold: bool = False):
     return None
 
 
+_NO_LINE_START_PUNCT = set("。，、！？；：）》】」』”’.,!?;:)]}")
+
+
 def _wrap_text_pixels(text: str, font, max_width: int) -> list[str]:
-    """按像素宽度精确折行，完美适配中英文混排且不超出卡片边界。"""
+    """按像素宽度精确折行并做中文避头点处理，防止单个句号或逗号孤立落到下一行。"""
     lines: list[str] = []
     for paragraph in str(text or "").split("\n"):
         para = paragraph.strip()
@@ -682,8 +688,12 @@ def _wrap_text_pixels(text: str, font, max_width: int) -> list[str]:
         for ch in para:
             trial = cur + ch
             if cur and font.getlength(trial) > max_width:
-                lines.append(cur)
-                cur = ch
+                if ch in _NO_LINE_START_PUNCT and len(cur) >= 2 and font.getlength(trial) <= max_width + 24:
+                    lines.append(trial)
+                    cur = ""
+                else:
+                    lines.append(cur)
+                    cur = ch
             else:
                 cur = trial
         if cur:

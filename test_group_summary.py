@@ -543,8 +543,9 @@ class GroupSummaryFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("00:05", stats["time_range"])
         self.assertIn("21:", stats["time_range"])
         self.assertNotIn("昨晚旧消息_0", " ".join(e["text"] for e in entries))
-        # 群主空白昵称自动显示为「群主」而不是原始 QQ 号
-        self.assertEqual(stats["top_speakers"][0][0], "群主")
+        # 空白昵称保持中立显示为「群友(尾号)」，不附带“群主/主人”等身份标签，也不受跨群缓存污染
+        self.assertEqual(stats["top_speakers"][0][0], "群友(0001)")
+        self.assertNotIn("群主", [name for name, _ in stats["top_speakers"]])
 
         # 均匀抽样覆盖全天（00点、中午与21点均保留）
         balanced_text = build_summary_transcript(entries, max_chars=2600, balanced=True)
