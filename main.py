@@ -18,6 +18,7 @@ from astrbot.core.agent.message import TextPart
 from .compat import install_astrna_compat, keep_system_identity
 from .group_admin import (
     ADMIN_TOOLS,
+    AVATAR_TOOL,
     BAN_TOOL,
     DELIVERED_REPLY_KEY,
     GET_NOTICE_TOOL,
@@ -1064,6 +1065,34 @@ class QQGroupFunPlugin(Star):
             event, target_qq=target_qq, target_name=target_name
         )
 
+    @filter.llm_tool(name=AVATAR_TOOL)
+    async def get_qq_avatar(
+        self,
+        event: AstrMessageEvent,
+        target_type: str = "",
+        target_qq: str = "",
+        target_name: str = "",
+        send_to_chat: bool = False,
+        use_as_draw_reference: bool = False,
+    ):
+        """查看自己、本群成员、机器人自己或当前 QQ 群的高清头像（直接返回头像画面供你查看、回答问题、发原图或衔接画图工具改图，支持免 @ 按昵称/引用定位）。
+
+        Args:
+            target_type(string): 可选目标类型：看发言者自己传 "self"，看机器人自己传 "bot"，看当前群头像传 "group"，看某位群成员传 "member" 或留空。
+            target_qq(string): 目标成员的 QQ 号，或填 "self"/"bot"/"group" 或对方群昵称；若当前消息已 @ 或引用目标可留空自动提取。
+            target_name(string): 可选；目标群友的群昵称、QQ 昵称或身份（如“群主”“主人”），可结合聊天上下文免 @ 填入。
+            send_to_chat(boolean): 仅当用户明确要求“把头像发出来/我要看原图”时设为 true，默认 false（不主动发图刷屏）。
+            use_as_draw_reference(boolean): 仅当用户要求基于这个头像改图、P图、加元素、换风格或二创时设为 true，方便后续画图工具直接以此头像作为底图；单纯看头像或问问题时保持 false。
+        """
+        return await self._get_group_admin().execute_get_avatar(
+            event,
+            target_type=target_type,
+            target_qq=target_qq,
+            target_name=target_name,
+            send_to_chat=send_to_chat,
+            use_as_draw_reference=use_as_draw_reference,
+        )
+
     @filter.on_llm_response(priority=15000)
     async def prevent_unverified_like_claims(self, event, response):
         """在发送前删掉没有 QQ 点赞接口结果支撑的状态话术。"""
@@ -1199,6 +1228,11 @@ class QQGroupFunPlugin(Star):
             and is_qq
             and _group_allowed(event, self.config)
         )
+        avatar_available = (
+            bool(self.config.get("avatar_view_enabled", True))
+            and is_qq
+            and (not gid or _group_allowed(event, self.config))
+        )
 
         to_remove = []
         if tools.get_tool(LIKE_TOOL) and not like_available:
@@ -1215,6 +1249,8 @@ class QQGroupFunPlugin(Star):
             to_remove.append(SUMMARY_TOOL)
         if tools.get_tool(POKE_TOOL) and not poke_available:
             to_remove.append(POKE_TOOL)
+        if tools.get_tool(AVATAR_TOOL) and not avatar_available:
+            to_remove.append(AVATAR_TOOL)
         if to_remove:
             request.func_tool = copy(tools)
             for name in to_remove:
@@ -1257,6 +1293,19 @@ class QQGroupFunPlugin(Star):
                 )
                 setattr(request, p_marker, True)
 
+        if avatar_available and request.func_tool.get_tool(AVATAR_TOOL):
+            av_marker = "_qqfun_avatar_hint_added"
+            if not getattr(request, av_marker, False):
+                request.system_prompt = (request.system_prompt or "") + (
+                    "\nQQ 查看头像规则：当用户提到或需要查看自己、本群成员、机器人自己或当前群的头像"
+                    "（例如“看看我头像怎么样”“他头像里是什么角色”“把某某的头像发出来”“看看咱们群头像”"
+                    "“帮我把我的头像改成赛博朋克风格”）时，先调用 get_qq_avatar 获取高清头像画面；"
+                    "支持看自己（target_type='self'）、机器人自己（target_type='bot'）、当前群头像（target_type='group'）或免 @ 按群昵称/名片/引用定位本群成员。"
+                    "只有用户明确要求把原图发到群里/聊天里时才传 send_to_chat=true；当用户要求基于头像改图、P图、加元素或重绘二创时传 use_as_draw_reference=true，看清头像后再继续调用画图工具。"
+                    "拿到头像后完全按用户的实际要求处理，用户没要求评价头像时不要强行评价。"
+                )
+                setattr(request, av_marker, True)
+
         if notice_read_available and request.func_tool.get_tool(GET_NOTICE_TOOL):
             n_marker = "_qqfun_get_notice_hint_added"
             if not getattr(request, n_marker, False):
@@ -1291,7 +1340,7 @@ class QQGroupFunPlugin(Star):
                 setattr(request, q_marker, True)
 
         # 把近期群友身份与进退群变动放入 extra_user_content_parts（不污染系统提示词缓存），帮助模型免 @ 找人。
-        if (like_available or poke_available or admin_available or query_available) and gid:
+        if (like_available or poke_available or avatar_available or admin_available or query_available) and gid:
             extra_parts = getattr(request, "extra_user_content_parts", None)
             if isinstance(extra_parts, list):
                 previous_part = getattr(request, "_qqfun_recent_speakers_part", None)

@@ -57,6 +57,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema['poke_back_probability']['default'], 70)
         self.assertEqual(schema['poke_reply_probability']['default'], 80)
         self.assertEqual(schema['poke_cooldown_seconds']['default'], 15)
+        self.assertTrue(schema['avatar_view_enabled']['default'])
+        self.assertEqual(schema['avatar_view_cooldown_seconds']['default'], 10)
 
     async def test_request_contents_and_event_unchanged(self):
         event = make_event(OWNER)

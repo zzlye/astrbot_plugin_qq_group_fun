@@ -14,11 +14,19 @@ import random
 import re
 import time
 from urllib.parse import unquote, urlparse
+import urllib.request
 
 try:
     from PIL import Image as PILImage
 except Exception:
     PILImage = None
+
+try:
+    from mcp.types import CallToolResult, ImageContent, TextContent
+except Exception:
+    CallToolResult = None
+    ImageContent = None
+    TextContent = None
 
 from astrbot.api import logger
 from astrbot.api.message_components import At, Face, Image, Plain, Reply
@@ -60,6 +68,7 @@ GET_NOTICE_TOOL = "get_qq_group_notice"
 SEND_NOTICE_TOOL = "send_qq_group_notice"
 QUERY_MEMBER_TOOL = "query_qq_member"
 POKE_TOOL = "poke_qq_member"
+AVATAR_TOOL = "get_qq_avatar"
 ADMIN_TOOLS = (
     BAN_TOOL,
     WHOLE_BAN_TOOL,
@@ -1192,6 +1201,164 @@ def parse_ad_patrol_json(raw_text: str) -> dict | None:
     return data
 
 
+def build_qq_avatar_urls(qq: str) -> list[str]:
+    """生成个人 QQ 高清头像候选地址（主备双源，提升拉取成功率）。"""
+    uid = normalize_qq(qq)
+    if not uid:
+        return []
+    return [
+        f"https://q1.qlogo.cn/g?b=qq&nk={uid}&s=640",
+        f"https://q.qlogo.cn/headimg_dl?dst_uin={uid}&spec=640&img_type=jpg",
+    ]
+
+
+def build_group_avatar_urls(group_id: str) -> list[str]:
+    """生成 QQ 群高清头像候选地址（主备双分辨率）。"""
+    gid = normalize_qq(group_id)
+    if not gid:
+        return []
+    return [
+        f"https://p.qlogo.cn/gh/{gid}/{gid}/640",
+        f"https://p.qlogo.cn/gh/{gid}/{gid}/100",
+    ]
+
+
+def _normalize_avatar_bytes(raw_bytes: bytes) -> tuple[bytes, str]:
+    """校验头像图片魔数并按需规范尺寸/格式，保证多模态看图和发送原图稳定快速。"""
+    if not raw_bytes or len(raw_bytes) < 100 or len(raw_bytes) > 8 * 1024 * 1024:
+        return b"", ""
+    mime = _sniff_image_mime(raw_bytes)
+    if not mime:
+        return b"", ""
+    if PILImage is not None and (
+        len(raw_bytes) > 350 * 1024 or mime not in ("image/jpeg", "image/png")
+    ):
+        try:
+            with PILImage.open(io.BytesIO(raw_bytes)) as im:
+                if im.mode in ("RGBA", "LA", "P"):
+                    bg = PILImage.new("RGB", im.size, (255, 255, 255))
+                    rgba = im.convert("RGBA")
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    rgb = bg
+                else:
+                    rgb = im.convert("RGB")
+                if max(rgb.size) > 640:
+                    rgb.thumbnail((640, 640))
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=88, optimize=True)
+                encoded = out.getvalue()
+                if encoded:
+                    return encoded, "image/jpeg"
+        except Exception:
+            pass
+    return raw_bytes, mime
+
+
+def _download_avatar_sync(urls: list[str], timeout: float = 8.0) -> tuple[bytes, str, str]:
+    """同步依次尝试拉取头像图片字节并返回首个有效图片（bytes, mime, url）。"""
+    last_err = ""
+    for url in urls:
+        if not url:
+            continue
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; QQGroupFun/1.3)"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if getattr(resp, "status", 200) != 200:
+                    last_err = f"HTTP {getattr(resp, 'status', 'err')}"
+                    continue
+                raw = resp.read(8 * 1024 * 1024 + 1)
+                img_bytes, mime = _normalize_avatar_bytes(raw)
+                if img_bytes and mime:
+                    return img_bytes, mime, url
+                last_err = "响应内容不是有效图片"
+        except Exception as error:
+            last_err = type(error).__name__
+            continue
+    raise RuntimeError(last_err or "头像地址均拉取失败")
+
+
+async def fetch_qq_avatar_image(
+    urls: list[str], timeout: float = 8.0
+) -> tuple[bytes, str, str]:
+    """异步在工作线程中拉取 QQ 个人或群高清头像，不阻塞主事件循环。"""
+    if not urls:
+        raise RuntimeError("没有可用的头像地址")
+    return await asyncio.wait_for(
+        asyncio.to_thread(_download_avatar_sync, urls, timeout),
+        timeout=timeout + 2.0,
+    )
+
+
+def _attach_avatar_for_draw_reference(event, avatar_url: str) -> bool:
+    """当用户明确要求基于头像改图/二创时，安全把头像挂入当前轮消息组件列表供后续画图插件读取。"""
+    if not avatar_url:
+        return False
+    msg_obj = getattr(event, "message_obj", None)
+    msg_list = getattr(msg_obj, "message", None)
+    if not isinstance(msg_list, list):
+        return False
+    for comp in msg_list:
+        if isinstance(comp, Image):
+            existing_url = str(getattr(comp, "url", "") or getattr(comp, "file", "") or "").strip()
+            if existing_url == avatar_url:
+                return True
+    try:
+        from_url = getattr(Image, "fromURL", None)
+        img_comp = from_url(avatar_url) if callable(from_url) else Image(file=avatar_url, url=avatar_url)
+        if not getattr(img_comp, "url", None):
+            img_comp.url = avatar_url
+        msg_list.append(img_comp)
+        return True
+    except Exception:
+        return False
+
+
+async def _send_avatar_to_chat(event, gid: str, sender_qq: str, b64_data: str) -> bool:
+    """当用户明确要求把头像原图发出来时，通过 OneBot 接口或事件通道发送头像原图。"""
+    if not b64_data:
+        return False
+    bot = getattr(event, "bot", None)
+    img_seg = [{"type": "image", "data": {"file": f"base64://{b64_data}"}}]
+    if bot is not None:
+        try:
+            if gid:
+                await asyncio.wait_for(
+                    bot.call_action(
+                        action="send_group_msg", group_id=int(gid), message=img_seg
+                    ),
+                    timeout=10.0,
+                )
+                return True
+            if sender_qq:
+                await asyncio.wait_for(
+                    bot.call_action(
+                        action="send_private_msg", user_id=int(sender_qq), message=img_seg
+                    ),
+                    timeout=10.0,
+                )
+                return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("[Q群趣味插件] 发送头像原图失败：%s", type(error).__name__)
+    sender = getattr(event, "send", None)
+    chain_builder = getattr(event, "chain_result", None)
+    if callable(sender) and callable(chain_builder):
+        try:
+            from_b64 = getattr(Image, "fromBase64", None)
+            img_comp = from_b64(b64_data) if callable(from_b64) else Image(file=f"base64://{b64_data}")
+            await sender(chain_builder([img_comp]))
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("[Q群趣味插件] 兜底发送头像原图失败：%s", type(error).__name__)
+    return False
+
+
 def _extract_plain_summary(event) -> str:
     """提取群聊消息的可读摘要，供广告巡检判断使用。"""
     parts = event.get_messages() if hasattr(event, "get_messages") else []
@@ -1230,6 +1397,7 @@ class GroupAdminService:
         self._notice_cache: dict[str, tuple[float, list[dict]]] = {}
         self._summary_cooldowns: dict[str, float] = {}
         self._poke_cooldowns: dict[tuple[str, str], float] = {}
+        self._avatar_cooldowns: dict[tuple[str, str], float] = {}
         self._recent_events: dict[str, deque[RecentGroupEvent]] = {}
         self._group_names: dict[str, str] = {}
 
@@ -2696,6 +2864,226 @@ class GroupAdminService:
         return await self._finish_admin(
             event, action_key, "success", summary, fallback, identity=identity
         )
+
+    async def execute_get_avatar(
+        self,
+        event,
+        target_type: str = "",
+        target_qq: str = "",
+        target_name: str = "",
+        send_to_chat: bool = False,
+        use_as_draw_reference: bool = False,
+    ):
+        """获取个人（自己/成员/机器人）或当前 QQ 群的高清头像，通过多模态工具结果直接交给主模型看图与后续处理。"""
+        if not self.config.get("avatar_view_enabled", True):
+            return "查看 QQ 头像功能当前已关闭。"
+        if event.get_platform_name() != "aiocqhttp":
+            return "当前不是 QQ 平台，无法获取 QQ 头像。"
+
+        gid = normalize_qq(event.get_group_id())
+        if gid and not fun_group_allowed(gid, self.config):
+            return "当前 QQ 群未开启趣味互动功能，无法查看头像。"
+
+        sender_qq = normalize_qq(event.get_sender_id())
+        bot_id = normalize_qq(event.get_self_id())
+        owner_qq = normalize_qq(self.config.get("owner_qq", ""))
+        is_owner = bool(owner_qq and sender_qq == owner_qq)
+        bot = getattr(event, "bot", None)
+
+        # 普通群友受防刷屏冷却保护，固定主人不受冷却限制。
+        cooldown = bounded_int(self.config.get("avatar_view_cooldown_seconds", 10), 0, 300, 10)
+        ckey = (gid or "private", sender_qq or "unknown")
+        now = time.monotonic()
+        if not is_owner and cooldown > 0:
+            remain = cooldown - (now - self._avatar_cooldowns.get(ckey, 0.0))
+            if remain > 0:
+                return f"查看头像太频繁啦，请过 {max(1, int(remain + 0.99))} 秒再试。"
+
+        t_type = str(target_type or "").strip().lower()
+        raw_qq = str(target_qq or "").strip()
+        raw_name = str(target_name or "").strip()
+        qq_l = _norm_name_key(raw_qq)
+        name_l = _norm_name_key(raw_name)
+        bot_aliases = {
+            _norm_name_key(a)
+            for a in normalize_word_list(self.config.get("bot_aliases", []))
+            if a
+        }
+
+        group_tokens = {"group", "群", "群头像", "本群", "本群头像", "群聊头像"}
+        bot_tokens = {"bot", "机器人", "你自己", "你的", "你", "机器人的头像"}
+        self_tokens = {"self", "me", "我", "自己", "本人", "我的"}
+
+        urls: list[str] = []
+        label = ""
+        target_desc = ""
+
+        # 1. 查看当前 QQ 群头像
+        if t_type == "group" or qq_l in group_tokens or name_l in group_tokens:
+            if not gid:
+                return "当前不是 QQ 群聊，无法获取群头像。"
+            group_name = self._group_names.get(gid, "")
+            if not group_name and bot is not None:
+                try:
+                    ginfo = await asyncio.wait_for(
+                        bot.call_action(action="get_group_info", group_id=int(gid)),
+                        timeout=2.0,
+                    )
+                    if isinstance(ginfo, dict):
+                        gn = str(ginfo.get("group_name") or "").strip()[:40]
+                        if gn:
+                            group_name = gn
+                            self._group_names[gid] = gn
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+            urls = build_group_avatar_urls(gid)
+            label = f"本群头像（《{group_name}》，群号 {gid}）" if group_name else f"本群头像（群号 {gid}）"
+            target_desc = f"group:{gid}"
+
+        # 2. 查看机器人自己的头像
+        elif (
+            t_type == "bot"
+            or qq_l in bot_tokens
+            or name_l in bot_tokens
+            or (bot_id and normalize_qq(raw_qq) == bot_id)
+            or (name_l and name_l in bot_aliases)
+            or (qq_l and qq_l in bot_aliases)
+        ):
+            if not bot_id:
+                return "未能识别机器人自己的 QQ 号，无法获取头像。"
+            urls = build_qq_avatar_urls(bot_id)
+            label = f"机器人自己的头像（QQ {bot_id}）"
+            target_desc = f"bot:{bot_id}"
+
+        # 3. 明确查看发言者自己的头像
+        elif t_type == "self" or qq_l in self_tokens or name_l in self_tokens:
+            if not sender_qq:
+                return "未能识别当前发言者的 QQ 号，无法获取头像。"
+            disp = self._known_names.get(sender_qq) or sender_qq
+            urls = build_qq_avatar_urls(sender_qq)
+            label = f"「{disp}」（当前发言者本人，QQ {sender_qq}）的头像"
+            target_desc = f"self:{sender_qq}"
+
+        # 4. 查看本群其他成员（支持 @、引用、免 @ 群昵称/群名片、主人/群主身份关键词）或私聊默认自己
+        else:
+            if not gid:
+                if (not raw_qq and not raw_name) or (sender_qq and normalize_qq(raw_qq) == sender_qq):
+                    if not sender_qq:
+                        return "未能识别当前发言者的 QQ 号，无法获取头像。"
+                    disp = self._known_names.get(sender_qq) or sender_qq
+                    urls = build_qq_avatar_urls(sender_qq)
+                    label = f"「{disp}」（当前发言者本人，QQ {sender_qq}）的头像"
+                    target_desc = f"self:{sender_qq}"
+                else:
+                    return "私聊场景仅支持查看你本人或机器人自己的头像哦。"
+            else:
+                mentions, reply_sender, _ = extract_explicit_mentions_and_reply(event)
+                if not raw_qq and not raw_name and not mentions and not reply_sender:
+                    if not sender_qq:
+                        return "未能识别当前发言者的 QQ 号，无法获取头像。"
+                    disp = self._known_names.get(sender_qq) or sender_qq
+                    urls = build_qq_avatar_urls(sender_qq)
+                    label = f"「{disp}」（当前发言者本人，QQ {sender_qq}）的头像"
+                    target_desc = f"self:{sender_qq}"
+                elif not raw_qq and not raw_name and not mentions and reply_sender == bot_id and bot_id:
+                    urls = build_qq_avatar_urls(bot_id)
+                    label = f"机器人自己的头像（QQ {bot_id}）"
+                    target_desc = f"bot:{bot_id}"
+                elif (name_l or qq_l) in {"主人", "固定主人", "你主人", "owner"}:
+                    if not owner_qq:
+                        return "当前未配置固定主人 QQ 号，无法定位主人头像。"
+                    members = await self.fetch_group_members(bot, gid)
+                    found = next((m for m in members if m["qq"] == owner_qq), None)
+                    if found is None and not members and bot is not None:
+                        exists, _, disp = await query_member_info(bot, gid, owner_qq)
+                        if exists:
+                            found = {"qq": owner_qq, "display": disp}
+                    if found is None:
+                        return "固定主人目前不在这个群里，无法在本群查看其头像。"
+                    urls = build_qq_avatar_urls(owner_qq)
+                    label = f"「{found['display']}」（固定主人，QQ {owner_qq}）的头像"
+                    target_desc = f"member:{owner_qq}"
+                elif (name_l or qq_l) in {"群主", "本群群主"}:
+                    members = await self.fetch_group_members(bot, gid)
+                    gowner = next((m for m in members if m.get("role") == "owner"), None)
+                    if gowner is None:
+                        return "未能在本群成员列表中找到群主信息。"
+                    urls = build_qq_avatar_urls(gowner["qq"])
+                    label = f"「{gowner['display']}」（本群群主，QQ {gowner['qq']}）的头像"
+                    target_desc = f"member:{gowner['qq']}"
+                else:
+                    resolved = await self.resolve_target_member(
+                        event,
+                        requested_qq=raw_qq,
+                        requested_name=raw_name,
+                        strict_fuzzy=False,
+                    )
+                    if resolved.status == "ambiguous":
+                        cands = "、".join(resolved.candidates)
+                        return f"本群找到多位名字相近的成员（{cands}），请先向用户确认要看哪一位的头像。"
+                    if resolved.status != "resolved" or not resolved.qq:
+                        hint = resolved.reason or "请确认对方昵称、@对方或引用对方消息"
+                        return f"未能在本群定位到目标成员（{hint}）；当前仅支持查看本群成员、自己、机器人或本群头像。"
+                    urls = build_qq_avatar_urls(resolved.qq)
+                    label = f"群友「{resolved.display_name or resolved.qq}」（QQ {resolved.qq}）的头像"
+                    target_desc = f"member:{resolved.qq}"
+
+        try:
+            img_bytes, mime_type, chosen_url = await fetch_qq_avatar_image(urls, timeout=8.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning(
+                "[Q群趣味插件] 获取 QQ 头像失败：group=%s target=%s err=%s",
+                gid or "private",
+                target_desc,
+                error,
+            )
+            return f"拉取{label}失败，可能是网络波动或头像暂时不可用，请稍后再试。"
+
+        self._avatar_cooldowns[ckey] = time.monotonic()
+        if len(self._avatar_cooldowns) > 2048:
+            cutoff = time.monotonic() - 600.0
+            self._avatar_cooldowns = {k: v for k, v in self._avatar_cooldowns.items() if v >= cutoff}
+
+        b64_data = base64.b64encode(img_bytes).decode("ascii")
+        sent_ok = False
+        if bool(send_to_chat):
+            sent_ok = await _send_avatar_to_chat(event, gid, sender_qq, b64_data)
+
+        ref_attached = False
+        if bool(use_as_draw_reference):
+            ref_attached = _attach_avatar_for_draw_reference(event, chosen_url)
+
+        logger.info(
+            "[Q群趣味插件] 已获取 QQ 头像：group=%s target=%s send_to_chat=%s draw_ref=%s bytes=%s",
+            gid or "private",
+            target_desc,
+            sent_ok,
+            ref_attached,
+            len(img_bytes),
+        )
+
+        notes = [f"已获取 {label}。", f"高清头像地址：{chosen_url}"]
+        if sent_ok:
+            notes.append("已将高清头像原图发送到当前聊天中，请勿再重复调用 send_message_to_user 发送原图。")
+        else:
+            notes.append("未向聊天发送原图；除非用户明确要求把原图发出来，否则不要调用 send_message_to_user 发送原图。")
+        if ref_attached:
+            notes.append("已自动把该头像挂为本轮画图参考图；如果你接下来调用画图工具（如 generate_image）进行改图/重绘/二创，画图工具会直接读取这张头像作为底图。")
+        notes.append("你现在已经直接看到这张头像图片，请完全按照用户的具体要求回应或继续调用后续工具；用户没有要求评价头像时不要强行长篇评价。")
+        text_note = "\n".join(notes)
+
+        if CallToolResult is not None and TextContent is not None and ImageContent is not None:
+            return CallToolResult(
+                content=[
+                    TextContent(type="text", text=text_note),
+                    ImageContent(type="image", data=b64_data, mimeType=mime_type),
+                ]
+            )
+        return text_note
 
     def find_recent_message(self, group_id: str, message_id: str) -> RecentGroupMessage | None:
         """在近期群消息缓存中按消息 ID 查找记录。"""

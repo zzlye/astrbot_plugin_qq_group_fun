@@ -63,10 +63,11 @@ def make_group_event(
     }
     if raw_extra:
         raw.update(raw_extra)
+    msg_parts = list(parts)
     ev = SimpleNamespace(
         unified_msg_origin=f"default:GroupMessage:{group}",
-        message_obj=SimpleNamespace(raw_message=raw, message_id=msg_id),
-        get_messages=lambda: parts,
+        message_obj=SimpleNamespace(raw_message=raw, message_id=msg_id, message=msg_parts),
+        get_messages=lambda: msg_parts,
         get_sender_id=lambda: sender,
         get_group_id=lambda: group,
         get_self_id=lambda: BOT,
@@ -1259,6 +1260,107 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ban_calls[0].kwargs["user_id"], int(TARGET))
         # 回复生成应合并为“撤回了 4 条拆字广告消息”
         self.assertIn("撤回了 4 条拆字广告消息", reply_provider.text_chat.await_args.kwargs["prompt"])
+
+    async def test_get_qq_avatar_targets_multimodal_send_draw_ref_and_cooldown(self):
+        """验证查看 QQ 头像：支持自己/免@成员/机器人/群头像、多模态返回、可选发原图、挂画图参考图及防刷屏冷却。"""
+        import io
+        from PIL import Image as PILImage
+        from .group_admin import AVATAR_TOOL, build_group_avatar_urls, build_qq_avatar_urls
+
+        self.assertIsNotNone(llm_tools.get_func(AVATAR_TOOL))
+
+        # 构造一份真实有效的 JPEG 头像字节
+        buf = io.BytesIO()
+        PILImage.new("RGB", (128, 128), (90, 160, 240)).save(buf, format="JPEG")
+        fake_jpeg = buf.getvalue()
+
+        members = [
+            {"user_id": int(OWNER), "nickname": "大主人", "card": "本群群主", "role": "owner"},
+            {"user_id": int(MEMBER), "nickname": "阿明", "card": "阿明同学", "role": "member"},
+            {"user_id": int(TARGET), "nickname": "小橘", "card": "小橘猫", "role": "member"},
+        ]
+
+        async def fake_action(action, **kw):
+            if action == "get_group_member_list":
+                return members
+            if action == "get_group_info":
+                return {"group_id": int(GROUP), "group_name": "测试趣味群"}
+            return {"status": "ok"}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin(
+            {
+                "avatar_view_enabled": True,
+                "avatar_view_cooldown_seconds": 30,
+                "bot_aliases": ["小助手"],
+            },
+            context=SimpleNamespace(
+                get_provider_by_id=lambda pid: None,
+                get_using_provider_async=AsyncMock(return_value=None),
+                persona_mgr=None,
+            ),
+        )
+
+        fetched_urls = []
+
+        async def fake_fetch(urls, timeout=8.0):
+            fetched_urls.append(urls[0])
+            return fake_jpeg, "image/jpeg", urls[0]
+
+        with patch("astrbot_plugin_qq_group_fun.group_admin.fetch_qq_avatar_image", side_effect=fake_fetch):
+            # 1. 普通成员免 @ 查群友「小橘」头像（默认不发原图到群里，返回多模态 CallToolResult）
+            ev_member = make_group_event([Plain("看看小橘的头像")], sender=MEMBER, role="member", bot=bot)
+            res1 = await plugin.get_qq_avatar(ev_member, target_name="小橘")
+            self.assertEqual(fetched_urls[-1], build_qq_avatar_urls(TARGET)[0])
+            self.assertTrue(hasattr(res1, "content"))
+            self.assertEqual(len(res1.content), 2)
+            self.assertEqual(res1.content[0].type, "text")
+            self.assertIn("小橘猫", res1.content[0].text)
+            self.assertIn("未向聊天发送原图", res1.content[0].text)
+            self.assertEqual(res1.content[1].type, "image")
+            self.assertEqual(res1.content[1].mimeType, "image/jpeg")
+            # 未传 send_to_chat 时不会往群里发图
+            sent_group_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"]
+            self.assertEqual(sent_group_calls, [])
+
+            # 2. 同一普通成员冷却期内再次调用被拦截
+            ev_cd = make_group_event([Plain("再看看我头像")], sender=MEMBER, role="member", bot=bot)
+            res_cd = await plugin.get_qq_avatar(ev_cd, target_type="self")
+            self.assertIsInstance(res_cd, str)
+            self.assertIn("频繁", res_cd)
+
+            # 3. 固定主人不受冷却限制：查看当前群头像 + 明确要求发原图到群
+            ev_group = make_group_event([Plain("把咱们群头像发出来")], sender=OWNER, role="owner", bot=bot)
+            res_group = await plugin.get_qq_avatar(ev_group, target_type="group", send_to_chat=True)
+            self.assertEqual(fetched_urls[-1], build_group_avatar_urls(GROUP)[0])
+            self.assertIn("测试趣味群", res_group.content[0].text)
+            self.assertIn("已将高清头像原图发送到当前聊天中", res_group.content[0].text)
+            sent_group_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"]
+            self.assertEqual(len(sent_group_calls), 1)
+            self.assertTrue(sent_group_calls[0].kwargs["message"][0]["data"]["file"].startswith("base64://"))
+
+            # 4. 固定主人按机器人别名看机器人自己头像
+            ev_bot = make_group_event([Plain("小助手看看你自己的头像")], sender=OWNER, role="owner", bot=bot)
+            res_bot = await plugin.get_qq_avatar(ev_bot, target_name="小助手")
+            self.assertEqual(fetched_urls[-1], build_qq_avatar_urls(BOT)[0])
+            self.assertIn("机器人自己的头像", res_bot.content[0].text)
+
+            # 5. 要求基于自己头像改图（use_as_draw_reference=True）：自动把头像 Image 挂到本轮消息组件，不改动 raw_message
+            ev_edit = make_group_event([Plain("帮我把我的头像改成赛博朋克风格")], sender=OWNER, role="owner", bot=bot)
+            raw_before = dict(ev_edit.message_obj.raw_message)
+            res_edit = await plugin.get_qq_avatar(ev_edit, target_type="self", use_as_draw_reference=True)
+            self.assertEqual(fetched_urls[-1], build_qq_avatar_urls(OWNER)[0])
+            self.assertIn("挂为本轮画图参考图", res_edit.content[0].text)
+            self.assertEqual(ev_edit.message_obj.raw_message, raw_before)
+            attached_imgs = [c for c in ev_edit.message_obj.message if isinstance(c, Image)]
+            self.assertEqual(len(attached_imgs), 1)
+            self.assertEqual(attached_imgs[0].url, build_qq_avatar_urls(OWNER)[0])
+
+            # 6. 不允许通过陌生人 QQ 号越界查非本群陌生人头像
+            ev_stranger = make_group_event([Plain("看看 999888777 的头像")], sender=OWNER, role="owner", bot=bot)
+            res_stranger = await plugin.get_qq_avatar(ev_stranger, target_qq="999888777")
+            self.assertIsInstance(res_stranger, str)
+            self.assertIn("未能在本群定位到目标成员", res_stranger)
 
 
 if __name__ == "__main__":
