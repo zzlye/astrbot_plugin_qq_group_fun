@@ -209,6 +209,12 @@
     "default": 5,
     "hint": "默认每累计 5 条群聊消息触发一次巡检，范围 1 到 100。"
   },
+  "ad_patrol_context_size": {
+    "description": "广告巡检上下文消息条数",
+    "type": "int",
+    "default": 20,
+    "hint": "每次触发广告巡检时发给判断模型的近期群聊记录条数（范围 6 到 40，默认最近 20 条），便于结合前后对话区分玩梗、测试、正常闲聊与拆字拼网址广告。"
+  },
   "ad_patrol_provider_id": {
     "description": "广告巡检判断模型",
     "type": "string",

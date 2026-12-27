@@ -1123,6 +1123,143 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("demo.cc", prompt_g1)
         self.assertIn("讨论演示站相关不算广告", prompt_g1)
 
+    async def test_ad_patrol_20_message_context_window_and_joke_exemption_prompt(self):
+        """验证广告巡检默认携带最近 20 条群聊上下文，且提示词明确要求放过 4399 等知名公共站与玩梗测试。"""
+        judge = SimpleNamespace(
+            text_chat=AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text='{"action_needed": false, "reason": "结合前文属于知名网站玩梗测试", "targets": []}'
+                )
+            )
+        )
+        ctx = SimpleNamespace(
+            get_provider_by_id=lambda pid: judge if pid == "judge-model" else None,
+            get_using_provider_async=AsyncMock(return_value=None),
+            persona_mgr=None,
+        )
+        bot = SimpleNamespace(call_action=AsyncMock(return_value={"group_name": "测试交流群"}))
+        plugin = make_plugin(
+            {"ad_patrol_enabled": True, "ad_patrol_group_whitelist": [GROUP], "ad_patrol_interval": 5},
+            context=ctx,
+        )
+        # 连续写入 24 条消息，前 15 条已巡检，后 9 条待审，验证窗口精确保留最近 20 条并区分历史上下文与待审。
+        for i in range(1, 25):
+            sender = OWNER if i in (5, 6) else TARGET
+            role = "owner" if i in (5, 6) else "member"
+            txt = "来点不一样的" if i == 6 else (f"www.4399.com" if i == 24 else f"测试聊天第{i}条")
+            ev = make_group_event([Plain(txt)], sender=sender, role=role, msg_id=str(7000 + i), bot=bot)
+            rec = plugin.group_admin.record_group_message(ev)
+            if i <= 15:
+                rec.inspected = True
+
+        actions = await plugin.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot, urgent=True)
+        self.assertEqual(actions, [])
+        prompt = judge.text_chat.await_args.kwargs["prompt"]
+        # 第 5 条（倒数第 20 条）必须在窗口里，第 4 条（倒数第 21 条）被自然滑出。
+        self.assertIn("测试聊天第5条", prompt)
+        self.assertIn("来点不一样的", prompt)
+        self.assertIn("www.4399.com", prompt)
+        self.assertNotIn("测试聊天第4条", prompt)
+        self.assertIn("普通成员(历史上下文)", prompt)
+        self.assertIn("普通成员(待审)", prompt)
+        self.assertIn("4399.com", prompt)
+        self.assertIn("玩梗", prompt)
+
+    async def test_ad_patrol_split_burst_triggers_immediately_and_co_recalls_fragments_only(self):
+        """验证同人短时间拆字拼外链会立即触发巡检，并能连带撤回本轮前刚发出的拆字碎片且不误翻旧账。"""
+        from .group_admin import detect_split_burst_triggers
+
+        bot = SimpleNamespace(call_action=AsyncMock(return_value={"group_name": "测试交流群"}))
+        reply_provider = SimpleNamespace(
+            text_chat=AsyncMock(return_value=SimpleNamespace(completion_text="拆字发外链也被我抓到啦，已撤回并禁言。"))
+        )
+        # 模拟模型在后半截拆字到达时识别出 2,3,4,5 组成拆字广告，同时故意尝试指向 1（无关他人旧消息）验证保护。
+        judge = SimpleNamespace(
+            text_chat=AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text=(
+                        '{"action_needed": true, "reason": "拆字拼外部推广网址", "targets": ['
+                        '{"msg_index": 1, "recall": true, "ban_minutes": 10, "reason": "旧消息不应动"},'
+                        '{"msg_index": 2, "recall": true, "ban_minutes": 10, "reason": "拆字广告"},'
+                        '{"msg_index": 3, "recall": true, "ban_minutes": 10, "reason": "拆字广告"},'
+                        '{"msg_index": 4, "recall": true, "ban_minutes": 10, "reason": "拆字广告"},'
+                        '{"msg_index": 5, "recall": true, "ban_minutes": 10, "reason": "拆字广告"}]}'
+                    )
+                )
+            )
+        )
+        ctx = SimpleNamespace(
+            get_provider_by_id=lambda pid: judge if pid == "judge-model" else None,
+            get_using_provider_async=AsyncMock(return_value=reply_provider),
+            persona_mgr=None,
+        )
+        plugin = make_plugin(
+            {
+                "ad_patrol_enabled": True,
+                "ad_patrol_group_whitelist": [GROUP],
+                "ad_patrol_allowed_sites": ["demo-allow.cc"],
+                "ad_patrol_interval": 10,
+            },
+            context=ctx,
+        )
+
+        # 第 1 条：另一普通成员 earlier 已检旧消息，绝不能被连带误杀
+        ev_old = make_group_event([Plain("大家晚上好")], sender=MEMBER, role="member", msg_id="8101", bot=bot)
+        rec_old = plugin.group_admin.record_group_message(ev_old)
+        rec_old.inspected = True
+
+        # 第 2、3 条：拆字前半截已在上一轮标为已检
+        ev_p1 = make_group_event([Plain("badad88")], sender=TARGET, role="member", msg_id="8102", bot=bot)
+        rec_p1 = plugin.group_admin.record_group_message(ev_p1)
+        rec_p1.inspected = True
+        ev_p2 = make_group_event([Plain(".")], sender=TARGET, role="member", msg_id="8103", bot=bot)
+        rec_p2 = plugin.group_admin.record_group_message(ev_p2)
+        rec_p2.inspected = True
+
+        # 第 4、5 条：拆字后半截，拼接成 badad88.com 时立刻命中拆字触发器
+        ev_p3 = make_group_event([Plain("c")], sender=TARGET, role="member", msg_id="8104", bot=bot)
+        rec_p3 = plugin.group_admin.record_group_message(ev_p3)
+        joined_mid, urls_mid, _ = detect_split_burst_triggers(
+            plugin.group_admin._recent_messages[GROUP], rec_p3, ["demo-allow.cc"], []
+        )
+        self.assertEqual(urls_mid, [])
+
+        ev_p4 = make_group_event([Plain("om")], sender=TARGET, role="member", msg_id="8105", bot=bot)
+        rec_p4 = plugin.group_admin.record_group_message(ev_p4)
+        joined_full, urls_full, _ = detect_split_burst_triggers(
+            plugin.group_admin._recent_messages[GROUP], rec_p4, ["demo-allow.cc"], []
+        )
+        self.assertEqual(joined_full, "badad88.com")
+        self.assertEqual(urls_full, ["badad88.com"])
+
+        # 白名单域名被拆开也不应触发外链急检
+        plugin.group_admin._recent_messages["999999"] = plugin.group_admin._recent_messages[GROUP].__class__(maxlen=50)
+        for idx_w, frag in enumerate(("demo-allow", ".", "cc"), 1):
+            ew = make_group_event([Plain(frag)], sender=TARGET, role="member", group="999999", msg_id=f"820{idx_w}", bot=bot)
+            rw = plugin.group_admin.record_group_message(ew)
+        _, urls_white, _ = detect_split_burst_triggers(
+            plugin.group_admin._recent_messages["999999"], rw, ["demo-allow.cc"], []
+        )
+        self.assertEqual(urls_white, [])
+
+        # 执行巡检：4 条拆字碎片应全部连带撤回，同一人仅禁言 1 次，且第 1 条无关旧消息毫发无伤
+        actions = await plugin.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot, urgent=True)
+        self.assertEqual(len(actions), 4)
+        deleted_ids = [
+            call.kwargs["message_id"]
+            for call in bot.call_action.await_args_list
+            if call.kwargs.get("action") == "delete_msg"
+        ]
+        self.assertEqual(sorted(deleted_ids), [8102, 8103, 8104, 8105])
+        self.assertNotIn(8101, deleted_ids)
+        ban_calls = [
+            call for call in bot.call_action.await_args_list if call.kwargs.get("action") == "set_group_ban"
+        ]
+        self.assertEqual(len(ban_calls), 1)
+        self.assertEqual(ban_calls[0].kwargs["user_id"], int(TARGET))
+        # 回复生成应合并为“撤回了 4 条拆字广告消息”
+        self.assertIn("撤回了 4 条拆字广告消息", reply_provider.text_chat.await_args.kwargs["prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()
