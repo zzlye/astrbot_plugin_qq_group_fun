@@ -1362,6 +1362,68 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(res_stranger, str)
             self.assertIn("未能在本群定位到目标成员", res_stranger)
 
+    async def test_bot_self_recall_works_even_outside_admin_whitelist_while_blocking_other_targets(self):
+        """验证主人/管理可让机器人撤回自身近期消息（含非群管白名单群），同时严禁非白名单群撤回他人或普通成员指使。"""
+        other_group = "200000099"
+        history_msgs = [
+            {"message_id": 60001, "time": 1000, "real_seq": 1, "sender": {"user_id": int(TARGET)}},
+            {"message_id": 60002, "time": 1001, "real_seq": 2, "sender": {"user_id": int(BOT)}},
+            {"message_id": 60003, "time": 1002, "real_seq": 3, "sender": {"user_id": int(BOT)}},
+        ]
+
+        async def fake_action(action, **kw):
+            if action == "get_group_msg_history":
+                return {"messages": history_msgs}
+            return {"status": "ok"}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        reply_provider = SimpleNamespace(
+            text_chat=AsyncMock(return_value=SimpleNamespace(completion_text="好嘞，我把自己刚发的那两条撤回啦。"))
+        )
+        ctx = SimpleNamespace(
+            get_provider_by_id=lambda pid: None,
+            get_using_provider_async=AsyncMock(return_value=reply_provider),
+            persona_mgr=None,
+        )
+        # other_group 不在 group_admin_whitelist 中（仅 GROUP 在白名单内）
+        plugin = make_plugin({"group_admin_whitelist": [GROUP], "bot_aliases": ["小助手"]}, context=ctx)
+
+        # 1. 非群管白名单群：主人让机器人撤回自己的最新 2 条消息 -> 允许并按时间从新到旧撤回 60003、60002
+        ev_self = make_group_event([Plain("撤回你自己的消息")], sender=OWNER, role="member", group=other_group, bot=bot)
+        await plugin.recall_qq_message(ev_self, target_qq="bot", count=2)
+        self.assertEqual(ev_self.get_extra(ADMIN_RESULT_KEY), ("recall", "success"))
+        deleted_ids = [
+            c.kwargs["message_id"]
+            for c in bot.call_action.await_args_list
+            if c.kwargs.get("action") == "delete_msg"
+        ]
+        self.assertEqual(deleted_ids, [60003, 60002])
+
+        # 2. 非群管白名单群：尝试撤回他人消息 -> 仍严格拦截
+        bot.call_action.reset_mock()
+        ev_other = make_group_event([Plain("撤回他的消息")], sender=OWNER, role="owner", group=other_group, bot=bot)
+        await plugin.recall_qq_message(ev_other, target_qq=TARGET, count=1)
+        self.assertEqual(ev_other.get_extra(ADMIN_RESULT_KEY), ("recall", "group_denied"))
+        bot.call_action.assert_not_awaited()
+
+        # 3. 普通成员尝试让机器人撤回自身消息 -> 权限拒绝
+        ev_member = make_group_event([Plain("撤回你自己的消息")], sender=MEMBER, role="member", group=other_group, bot=bot)
+        await plugin.recall_qq_message(ev_member, target_name="小助手", count=1)
+        self.assertEqual(ev_member.get_extra(ADMIN_RESULT_KEY), ("recall", "permission_denied"))
+        bot.call_action.assert_not_awaited()
+
+        # 4. 非群管白名单群内，prepare_fun_tools 对固定主人保留 RECALL_TOOL（其他群管工具仍裁剪），对普通成员全部裁剪
+        shared = ToolSet(tools=[FunctionTool(name=n, description="测试", parameters={}) for n in ADMIN_TOOLS])
+        req_owner = SimpleNamespace(system_prompt="原人设", func_tool=shared)
+        await plugin.prepare_fun_tools(ev_self, req_owner)
+        self.assertIsNotNone(req_owner.func_tool.get_tool(RECALL_TOOL))
+        self.assertIsNone(req_owner.func_tool.get_tool(BAN_TOOL))
+        self.assertIn("撤回自身消息规则", req_owner.system_prompt)
+
+        req_member = SimpleNamespace(system_prompt="原人设", func_tool=shared)
+        await plugin.prepare_fun_tools(ev_member, req_member)
+        self.assertIsNone(req_member.func_tool.get_tool(RECALL_TOOL))
+
 
 if __name__ == "__main__":
     unittest.main()

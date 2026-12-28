@@ -3672,11 +3672,46 @@ class GroupAdminService:
                 "群管理功能现在关着呢，暂时没法撤回消息哦。",
             )
         gid = normalize_qq(event.get_group_id())
-        if event.get_platform_name() != "aiocqhttp" or not admin_group_allowed(gid, self.config):
+        if event.get_platform_name() != "aiocqhttp" or not gid:
             return await self._finish_admin(
                 event, action_key, "group_denied",
-                "当前 QQ 群不在群管理白名单中，没有执行撤回。",
-                "这个群没有开启群管理功能哦。",
+                "当前不是 QQ 群聊，没有执行撤回。",
+                "只有在 QQ 群里才能撤回群消息哦。",
+            )
+
+        bot_id = normalize_qq(event.get_self_id())
+        mentions, reply_sender, reply_msg_id = extract_explicit_mentions_and_reply(event)
+        max_recall = bounded_int(count or 1, 1, 10, 1)
+
+        # 判断是否要撤回机器人自己发出的消息（QQ 普通成员也可在 2 分钟内撤回自己的消息，不依赖群管权限）。
+        raw_qq = str(target_qq or "").strip()
+        raw_name = str(target_name or "").strip()
+        qq_l = _norm_name_key(raw_qq)
+        name_l = _norm_name_key(raw_name)
+        bot_aliases = {
+            _norm_name_key(a)
+            for a in normalize_word_list(self.config.get("bot_aliases", []))
+            if a
+        }
+        bot_self_tokens = {"bot", "机器人", "自己", "你自己", "你的", "你", "我自己的消息"}
+        wants_bot_self_recall = bool(
+            bot_id
+            and (
+                qq_l in bot_self_tokens
+                or name_l in bot_self_tokens
+                or normalize_qq(raw_qq) == bot_id
+                or (name_l and name_l in bot_aliases)
+                or (qq_l and qq_l in bot_aliases)
+                or (reply_msg_id and reply_sender == bot_id and not raw_qq and not raw_name)
+            )
+        )
+
+        in_admin_whitelist = admin_group_allowed(gid, self.config)
+        if not in_admin_whitelist and not wants_bot_self_recall:
+            return await self._finish_admin(
+                event, action_key, "group_denied",
+                "当前 QQ 群不在群管理白名单中，不能撤回他人消息（仅允许主人/群主/管理员要求撤回机器人自己发的消息）。",
+                "这个群没有开启群管理功能哦，不过你要是想让我撤回我自己刚发的消息，直接跟我说就行。",
             )
 
         identity = await resolve_verified_identity(event, owner_qq)
@@ -3697,23 +3732,27 @@ class GroupAdminService:
                 identity=identity,
             )
 
-        mentions, reply_sender, reply_msg_id = extract_explicit_mentions_and_reply(event)
-        max_recall = bounded_int(count or 1, 1, 10, 1)
-
         # 情况 1：明确引用了某条消息且只需要撤回单条（或未指定其他目标）。
         if (
             reply_msg_id
-            and not target_name
-            and (not target_qq or normalize_qq(target_qq) == reply_sender)
+            and not raw_name
+            and (not raw_qq or normalize_qq(raw_qq) == reply_sender or (wants_bot_self_recall and reply_sender == bot_id))
             and max_recall == 1
         ):
             msg_owner = reply_sender
             if not msg_owner:
                 cached = self.find_recent_message(gid, reply_msg_id)
                 msg_owner = cached.sender_qq if cached else ""
+            if not in_admin_whitelist and msg_owner != bot_id:
+                return await self._finish_admin(
+                    event, action_key, "group_denied",
+                    "当前 QQ 群不在群管理白名单中，不能撤回他人的引用消息。",
+                    "这个群没开群管白名单，我只能撤回我自己刚发的消息哦。",
+                    identity=identity,
+                )
             if msg_owner:
                 protected, reason = is_protected_target(
-                    msg_owner, "unknown", owner_qq, event.get_self_id(), "recall", identity.is_owner
+                    msg_owner, "unknown", owner_qq, bot_id, "recall", identity.is_owner
                 )
                 if protected:
                     return await self._finish_admin(
@@ -3744,38 +3783,41 @@ class GroupAdminService:
                 return await self._finish_admin(
                     event, action_key, "failed",
                     f"尝试撤回这条引用消息失败，可能是超时、已撤回或权限不足（{err_text[:80]}）。",
-                    "这条消息没撤掉呢，可能是权限不够或者已经不能撤回了。",
+                    "这条消息没撤掉呢，可能是权限不够或者已经超过2分钟不能撤回了。",
                     identity=identity,
                 )
 
-        # 情况 2：按 QQ、昵称或群名片自动定位目标成员并撤回其近期消息。
-        resolved = await self.resolve_target_member(
-            event,
-            requested_qq=target_qq,
-            requested_name=target_name,
-            strict_fuzzy=False,
-        )
-        if resolved.status == "ambiguous":
-            cand = "、".join(resolved.candidates)
-            detail = f"（匹配到：{cand}）" if cand else ""
-            return await self._finish_admin(
-                event, action_key, "ambiguous_target",
-                f"群里找到多位名字相近的成员{detail}，没有执行撤回；请自然询问对方要撤回哪一位的消息。",
-                f"群里有几位名字相近的成员{detail}，要撤回哪一位的发言呀？",
-                identity=identity,
+        # 情况 2：撤回机器人自己最近发的消息，或按 QQ/昵称/群名片定位成员撤回其近期消息。
+        if wants_bot_self_recall:
+            target = bot_id
+        else:
+            resolved = await self.resolve_target_member(
+                event,
+                requested_qq=raw_qq,
+                requested_name=raw_name,
+                strict_fuzzy=False,
             )
-        if resolved.status != "resolved" or not resolved.qq:
-            hint = f"（{resolved.reason}）" if resolved.reason else ""
-            return await self._finish_admin(
-                event, action_key, "invalid_target",
-                f"没有确认要撤回哪条消息或哪位成员的发言{hint}；请自然提醒对方说明昵称、引用消息或 @ 对方。",
-                "要撤回哪条消息呀？说一下名字、引用一下或者 @ 对方告诉我吧。",
-                identity=identity,
-            )
-        target = resolved.qq
+            if resolved.status == "ambiguous":
+                cand = "、".join(resolved.candidates)
+                detail = f"（匹配到：{cand}）" if cand else ""
+                return await self._finish_admin(
+                    event, action_key, "ambiguous_target",
+                    f"群里找到多位名字相近的成员{detail}，没有执行撤回；请自然询问对方要撤回哪一位的消息。",
+                    f"群里有几位名字相近的成员{detail}，要撤回哪一位的发言呀？",
+                    identity=identity,
+                )
+            if resolved.status != "resolved" or not resolved.qq:
+                hint = f"（{resolved.reason}）" if resolved.reason else ""
+                return await self._finish_admin(
+                    event, action_key, "invalid_target",
+                    f"没有确认要撤回哪条消息或哪位成员的发言{hint}；请自然提醒对方说明昵称、引用消息或 @ 对方。",
+                    "要撤回哪条消息呀？说一下名字、引用一下或者 @ 对方告诉我吧。",
+                    identity=identity,
+                )
+            target = resolved.qq
 
         protected, reason = is_protected_target(
-            target, "unknown", owner_qq, event.get_self_id(), "recall", identity.is_owner
+            target, "unknown", owner_qq, bot_id, "recall", identity.is_owner
         )
         if protected:
             return await self._finish_admin(
@@ -3787,10 +3829,11 @@ class GroupAdminService:
 
         msg_ids = await self._collect_target_message_ids(bot, gid, target, max_recall)
         if not msg_ids:
+            who_tip = "我自己" if target == bot_id else f"目标成员（QQ {target}）"
             return await self._finish_admin(
                 event, action_key, "not_found",
-                f"近期群聊里没有找到目标成员（QQ {target}）可撤回的消息。",
-                "近期记录里没找到对方可撤回的消息呢。",
+                f"近期群聊里没有找到{who_tip}可撤回的消息。",
+                "近期记录里没找到可撤回的消息呢。",
                 identity=identity,
             )
 
@@ -3805,10 +3848,11 @@ class GroupAdminService:
                 continue
 
         if deleted == 0:
+            who_tip = "我自己" if target == bot_id else f"目标成员（QQ {target}）"
             return await self._finish_admin(
                 event, action_key, "failed",
-                f"尝试撤回目标成员（QQ {target}）的 {len(msg_ids)} 条消息均失败，可能是权限不足或消息已过撤回时限。",
-                "那几条消息没撤掉呢，可能是权限不够或者超时了。",
+                f"尝试撤回{who_tip}的 {len(msg_ids)} 条消息均失败，可能是权限不足或已超过 QQ 2分钟撤回时限。",
+                "那几条消息没撤掉呢，可能是超过 2 分钟或者权限不够了。",
                 identity=identity,
             )
         logger.info(
@@ -3818,17 +3862,18 @@ class GroupAdminService:
             deleted,
             identity.sender_qq,
         )
+        who_done = "我自己" if target == bot_id else f"目标成员（QQ {target}）"
         return await self._finish_admin(
             event, action_key, "success",
-            f"已成功撤回目标成员（QQ {target}）最近的 {deleted} 条消息。",
-            f"已经把对方最近的 {deleted} 条消息撤回啦。",
+            f"已成功撤回{who_done}最近的 {deleted} 条消息。",
+            f"已经把刚才那 {deleted} 条消息撤回啦。",
             identity=identity,
         )
 
     async def _collect_target_message_ids(
         self, bot, group_id: str, target_qq: str, limit: int
     ) -> list[str]:
-        """收集某位群友最近可撤回的消息 ID，优先取 OneBot 群历史，失败时回退本地缓冲。"""
+        """收集某位群友（含机器人自己）最近可撤回的消息 ID，按时间从新到旧排序优先取 OneBot 群历史。"""
         ids: list[str] = []
         try:
             history = await asyncio.wait_for(
@@ -3837,14 +3882,24 @@ class GroupAdminService:
                     group_id=int(group_id),
                     message_seq=0,
                     count=30,
-                    reverseOrder=True,
+                    reverseOrder=False,
                 ),
                 timeout=3.0,
             )
             messages = history.get("messages", []) if isinstance(history, dict) else []
-            for msg in reversed(messages):
-                if not isinstance(msg, dict):
-                    continue
+            # 按真实时间戳与序号从新到旧排序，兼容不同 OneBot 实现的返回顺序差异。
+            indexed = [
+                (
+                    int(m.get("time") or 0),
+                    int(m.get("real_seq") or 0),
+                    pos,
+                    m,
+                )
+                for pos, m in enumerate(messages)
+                if isinstance(m, dict)
+            ]
+            indexed.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+            for _, _, _, msg in indexed:
                 sender = msg.get("sender") if isinstance(msg.get("sender"), dict) else {}
                 uid = normalize_qq(sender.get("user_id") or msg.get("user_id"))
                 mid = str(msg.get("message_id") or "").strip()

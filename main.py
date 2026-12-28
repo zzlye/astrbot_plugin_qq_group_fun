@@ -915,12 +915,12 @@ class QQGroupFunPlugin(Star):
         count: int = 1,
         target_name: str = "",
     ) -> str | None:
-        """撤回 QQ 群里的消息（强制身份核验：仅主人、本群群主或群管理员可用；无需必须引用或 @，可按上下文和昵称找人）。
+        """撤回 QQ 群里的消息（强制身份核验：仅主人、本群群主或群管理员可用；支持撤回机器人自己刚发的消息，也支持免 @ 按昵称撤回他人消息）。
 
         Args:
-            target_qq(string): 要撤回消息的成员 QQ 号或昵称/群名片；若用户直接引用了某条消息，可留空直接撤回该引用消息。
-            count(int): 撤回数量（1到10），未说明时传1。
-            target_name(string): 可选；要撤回消息的成员群昵称或群名片（可根据近期聊天上下文理解后填入）。
+            target_qq(string): 要撤回消息的成员 QQ 号或昵称/群名片；撤回机器人自己发的消息请传 “bot”；若用户直接引用了某条消息，可留空直接撤回该引用消息。
+            count(int): 撤回数量（1到10），未说明时传1（例如机器人连发了图和文字想一起撤可传2）。
+            target_name(string): 可选；要撤回消息的成员群昵称或群名片，撤回机器人自己也可传 “bot”（可根据近期聊天上下文理解后填入）。
         """
         return await self._get_group_admin().execute_recall(
             event, target_qq=target_qq, count=count, target_name=target_name
@@ -1233,6 +1233,20 @@ class QQGroupFunPlugin(Star):
             and is_qq
             and admin_group_allowed(gid, self.config)
         )
+        # 即使当前群未加入群管白名单，也对固定主人/本群群主/管理员保留撤回工具，允许要求机器人撤回自己刚发的消息。
+        sender_id_probe = (
+            identify(event, self.config.get("owner_qq", ""), recognize_roles=True)
+            if (not admin_available and is_qq and gid)
+            else None
+        )
+        self_recall_only = (
+            not admin_available
+            and self.config.get("group_admin_enabled", True)
+            and is_qq
+            and bool(gid)
+            and sender_id_probe is not None
+            and (sender_id_probe.is_owner or sender_id_probe.group_role in ("owner", "admin"))
+        )
         query_available = (
             is_qq
             and bool(gid)
@@ -1278,6 +1292,8 @@ class QQGroupFunPlugin(Star):
             to_remove.append(LIKE_TOOL)
         if not admin_available:
             for name in ADMIN_TOOLS:
+                if name == RECALL_TOOL and self_recall_only:
+                    continue
                 if tools.get_tool(name):
                     to_remove.append(name)
         if tools.get_tool(QUERY_MEMBER_TOOL) and not query_available:
@@ -1320,10 +1336,18 @@ class QQGroupFunPlugin(Star):
                     "不需要用户必须 @ 或引用：你可以直接结合聊天上下文、AstrBot 群聊记录与近期群友参考，"
                     "把识别到的目标 QQ 号或群昵称/群名片填入 target_qq 或 target_name，"
                     "程序会自动核对群成员列表与重名歧义并执行权限与目标保护检查"
-                    "（踢人仅限固定主人；开启/解除全员禁言仅限固定主人或本群群主；禁言/解禁/撤回/改群昵称/发群公告仅限主人、群主和管理员；禁止禁言或踢出主人、群主、管理员或自己）。"
+                    "（踢人仅限固定主人；开启/解除全员禁言仅限固定主人或本群群主；禁言/解禁/撤回/改群昵称/发群公告仅限主人、群主和管理员；禁止禁言或踢出主人、群主、管理员或自己；撤回机器人自己刚发的消息传 target_qq='bot'）。"
                     "每种群管工具在一轮消息中最多调用一次，不要在没调用或失败时声称已经执行。"
                 )
                 setattr(request, admin_marker, True)
+        elif self_recall_only and request.func_tool.get_tool(RECALL_TOOL):
+            sr_marker = "_qqfun_self_recall_hint_added"
+            if not getattr(request, sr_marker, False):
+                request.system_prompt = (request.system_prompt or "") + (
+                    "\nQQ 撤回自身消息规则：本群未开启完整群管白名单，不能撤回他人消息；但当固定主人、本群群主或群管理员明确让你撤回机器人自己刚发的消息"
+                    "（例如“撤回你自己的消息”“把你刚才那条/那张图撤回”）时，调用 recall_qq_message 并传 target_qq='bot'（连发多条想一起撤时按需设置 count）。"
+                )
+                setattr(request, sr_marker, True)
 
         if poke_available and request.func_tool.get_tool(POKE_TOOL):
             p_marker = "_qqfun_poke_hint_added"
