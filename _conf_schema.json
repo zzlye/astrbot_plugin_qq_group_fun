@@ -61,6 +61,12 @@
     "default": [],
     "hint": "可选；填写机器人在群里的常用称呼或昵称。群聊消息带到这些称呼时，主动回复会像 @ 一样优先判断是否接话，直接点赞口令也会自动识别开头称呼。"
   },
+  "preserve_wake_name_in_prompt": {
+    "description": "保留被唤醒前缀切掉的句首称呼主语",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，如果 AstrBot 的唤醒词配置了机器人人名（如角色昵称），插件会在发给模型和写入上下文前自动还原句首被切掉的称呼（不改动 /命令），避免出现主语缺失导致语义听反。"
+  },
   "active_reply_enabled": {
     "description": "启用模型判断主动回复",
     "type": "bool",

@@ -61,6 +61,75 @@ JUDGE_REPLY_KEY = "_qqfun_reply_judge_result"
 LIKE_NUMBER_PATTERN = r"(?:\d{1,2}|二十|十[一二三四五六七八九]?|[一二两三四五六七八九])"
 
 
+def _is_name_wake_prefix(prefix: str) -> bool:
+    """判断前缀是否为自然语言称呼/人名（排除 / ! # 等命令符号前缀）。"""
+    p = str(prefix or "").strip()
+    if not p or p[0] in "/!！#.。@~-$%?？\\":
+        return False
+    return bool(re.search(r"[\u4e00-\u9fffA-Za-z]", p))
+
+
+def _restore_stripped_wake_name(event, request, config: dict, context=None) -> bool:
+    """当 AstrBot 的 wake_prefix 把句首人名主语（如机器人昵称）切掉时，从原始文本段还原完整句意。"""
+    if not isinstance(config, dict) or not config.get("preserve_wake_name_in_prompt", True):
+        return False
+    if request is None or not hasattr(request, "prompt"):
+        return False
+    parts = event.get_messages() if hasattr(event, "get_messages") else []
+    raw_plain = "".join(
+        str(getattr(part, "text", "") or "")
+        for part in parts
+        if isinstance(part, Plain)
+    ).strip()
+    if not raw_plain:
+        return False
+
+    candidates: list[str] = list(_bot_aliases(config))
+    if context is not None:
+        getter = getattr(context, "get_config", None)
+        if callable(getter):
+            try:
+                umo = getattr(event, "unified_msg_origin", None)
+                ab_cfg = getter(umo=umo) if umo else getter()
+                if isinstance(ab_cfg, dict):
+                    for wp in normalize_word_list(ab_cfg.get("wake_prefix", [])):
+                        candidates.append(wp)
+            except Exception:
+                pass
+
+    # 去重、过滤斜杠等命令符号前缀，并按长度降序优先匹配更长的完整称呼。
+    name_prefixes: list[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        c = str(cand or "").strip()
+        if not _is_name_wake_prefix(c):
+            continue
+        key = c.casefold()
+        if key not in seen:
+            seen.add(key)
+            name_prefixes.append(c)
+    if not name_prefixes:
+        return False
+    name_prefixes.sort(key=len, reverse=True)
+
+    prompt_s = str(getattr(request, "prompt", "") or "").strip()
+    for prefix in name_prefixes:
+        if len(raw_plain) < len(prefix):
+            continue
+        if raw_plain[: len(prefix)].casefold() != prefix.casefold():
+            continue
+        remainder = raw_plain[len(prefix) :].strip()
+        if remainder:
+            if prompt_s == remainder:
+                request.prompt = raw_plain
+                return True
+        else:
+            if prompt_s in ("", "<attachment>"):
+                request.prompt = raw_plain
+                return True
+    return False
+
+
 def _bot_aliases(config) -> tuple[str, ...]:
     """提取面板配置的机器人称呼/唤醒词，供主动回复和直接点赞口令识别使用。"""
     if not isinstance(config, dict):
@@ -1215,7 +1284,10 @@ class QQGroupFunPlugin(Star):
 
     @filter.on_llm_request(priority=5000)
     async def prepare_fun_tools(self, event: AstrMessageEvent, request):
-        """按群白名单与开关动态裁剪点赞和群管工具，并附带清晰的使用规则。"""
+        """按群白名单与开关动态裁剪点赞和群管工具，还原被唤醒词切掉的句首人名主语，并附带清晰的使用规则。"""
+        if event.get_platform_name() == "aiocqhttp":
+            if _restore_stripped_wake_name(event, request, self.config, getattr(self, "context", None)):
+                logger.debug("[Q群趣味插件] 已还原被唤醒前缀切掉的句首称呼主语")
         tools = getattr(request, "func_tool", None)
         if tools is None:
             return

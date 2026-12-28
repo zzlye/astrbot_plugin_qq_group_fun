@@ -43,6 +43,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(schema['group_notice_auto_inject']['default'])
         self.assertEqual(schema['owner_qq']['default'], '')
         self.assertEqual(schema['bot_aliases']['default'], [])
+        self.assertTrue(schema['preserve_wake_name_in_prompt']['default'])
         self.assertEqual(schema['ad_patrol_instant_trigger_keywords']['default'], [])
         self.assertEqual(schema['ad_patrol_context_size']['default'], 20)
         self.assertEqual(schema['ad_patrol_group_allowed_sites']['default'], [])
@@ -128,6 +129,50 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         event.bot.call_action.assert_awaited_once_with(action='get_group_member_info',
             group_id=int(GROUP), user_id=int(MEMBER), no_cache=True)
         self.assertIn('"当前群身份":"管理员"', request.system_prompt)
+
+    async def test_restore_stripped_wake_name_preserves_subject_and_skips_slash_commands(self):
+        """验证被 AstrBot wake_prefix 切掉的句首人名主语能准确还原，同时绝不误改 /命令 或正常正文。"""
+        from astrbot.api.message_components import At, Plain
+
+        self.plugin.config['bot_aliases'] = ['小助手']
+        self.plugin.config['preserve_wake_name_in_prompt'] = True
+        self.plugin.context = SimpleNamespace(
+            get_config=lambda umo=None: {'wake_prefix': ['/cmd', '小丸子']}
+        )
+
+        # 1. 句首人名被 wake_prefix 切掉（主语消失）-> 自动还原完整原句
+        ev1 = make_event(MEMBER)
+        ev1.get_messages = lambda: [Plain('小丸子又离成神更近了一步')]
+        req1 = ProviderRequest(prompt='又离成神更近了一步', system_prompt='原人设')
+        await self.plugin.prepare_fun_tools(ev1, req1)
+        self.assertEqual(req1.prompt, '小丸子又离成神更近了一步')
+
+        # 2. @ 后紧跟人名也被切掉 -> 同样准确还原
+        ev2 = make_event(MEMBER)
+        ev2.get_messages = lambda: [At(qq='999999'), Plain(' 小助手吃午饭了吗')]
+        req2 = ProviderRequest(prompt='吃午饭了吗', system_prompt='原人设')
+        await self.plugin.prepare_fun_tools(ev2, req2)
+        self.assertEqual(req2.prompt, '小助手吃午饭了吗')
+
+        # 3. 斜杠命令 /cmd 绝对不能被还原
+        ev3 = make_event(MEMBER)
+        ev3.get_messages = lambda: [Plain('/cmd 测试参数')]
+        req3 = ProviderRequest(prompt='测试参数', system_prompt='原人设')
+        await self.plugin.prepare_fun_tools(ev3, req3)
+        self.assertEqual(req3.prompt, '测试参数')
+
+        # 4. 仅喊了一声名字（正文被切空）-> 还原为名字本身
+        ev4 = make_event(MEMBER)
+        ev4.get_messages = lambda: [Plain('小丸子')]
+        req4 = ProviderRequest(prompt='', system_prompt='原人设')
+        await self.plugin.prepare_fun_tools(ev4, req4)
+        self.assertEqual(req4.prompt, '小丸子')
+
+        # 5. 开关关闭时保持原样
+        self.plugin.config['preserve_wake_name_in_prompt'] = False
+        req5 = ProviderRequest(prompt='又离成神更近了一步', system_prompt='原人设')
+        await self.plugin.prepare_fun_tools(ev1, req5)
+        self.assertEqual(req5.prompt, '又离成神更近了一步')
 
     async def test_role_disabled_never_queries_api(self):
         self.plugin.config['recognize_group_roles'] = False
