@@ -59,6 +59,10 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema['poke_cooldown_seconds']['default'], 15)
         self.assertTrue(schema['avatar_view_enabled']['default'])
         self.assertEqual(schema['avatar_view_cooldown_seconds']['default'], 10)
+        self.assertFalse(schema['recall_archive_enabled']['default'])
+        self.assertEqual(schema['recall_archive_group_whitelist']['default'], [])
+        self.assertEqual(schema['recall_archive_retention_hours']['default'], 24)
+        self.assertEqual(schema['recall_archive_max_disk_mb']['default'], 100)
 
     async def test_request_contents_and_event_unchanged(self):
         event = make_event(OWNER)

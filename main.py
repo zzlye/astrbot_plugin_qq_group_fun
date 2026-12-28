@@ -34,9 +34,11 @@ from .group_admin import (
     compose_natural_action_reply,
     deliver_action_reply,
     extract_action_error_text,
+    normalize_qq_list,
     normalize_word_list,
 )
 from .group_summary import SUMMARY_TOOL, summary_group_allowed
+from .recall_archive import RECALL_QUERY_TOOL, recall_archive_group_allowed
 from .identity import apply_member_info, identify, normalize_qq, render_identity
 from .qq_faces import (
     build_qq_face_prompt,
@@ -1093,6 +1095,34 @@ class QQGroupFunPlugin(Star):
             use_as_draw_reference=use_as_draw_reference,
         )
 
+    @filter.llm_tool(name=RECALL_QUERY_TOOL)
+    async def query_qq_recalled_messages(
+        self,
+        event: AstrMessageEvent,
+        target_name: str = "",
+        target_qq: str = "",
+        limit: int = 5,
+        send_images: str = "none",
+        group_id: str = "",
+    ):
+        """查询当前 QQ 群近期被撤回的文字与留存图片（强制身份核验：仅限固定主人、本群群主或群管理员；默认只看图不发回群里，按需发送原图）。
+
+        Args:
+            target_name(string): 可选；要查哪位群友撤回的消息，直接填对方群昵称或 QQ 昵称（支持免 @），留空查本群最新撤回。
+            target_qq(string): 可选；要查哪位群友的 QQ 号，留空则自动按 @/引用/昵称或查全群最新撤回。
+            limit(int): 查询最新撤回条数（1到10），默认5。
+            send_images(string): 是否把撤回原图发出来：默认 "none"（你先看图并用文字说明，不往群里二次扩散）；仅当有权查询者明确要求发到群里时传 "group"，明确要求私聊发他时传 "private"。
+            group_id(string): 可选；固定主人在私聊查询时可指定要查看的 QQ 群号，群聊内留空即可。
+        """
+        return await self._get_group_admin().execute_query_recalled_messages(
+            event,
+            target_name=target_name,
+            target_qq=target_qq,
+            limit=limit,
+            send_images=send_images,
+            group_id=group_id,
+        )
+
     @filter.on_llm_response(priority=15000)
     async def prevent_unverified_like_claims(self, event, response):
         """在发送前删掉没有 QQ 点赞接口结果支撑的状态话术。"""
@@ -1233,6 +1263,15 @@ class QQGroupFunPlugin(Star):
             and is_qq
             and (not gid or _group_allowed(event, self.config))
         )
+        recall_query_available = (
+            bool(self.config.get("recall_archive_enabled", False))
+            and is_qq
+            and (
+                recall_archive_group_allowed(gid, self.config)
+                if gid
+                else bool(normalize_qq_list(self.config.get("recall_archive_group_whitelist", [])))
+            )
+        )
 
         to_remove = []
         if tools.get_tool(LIKE_TOOL) and not like_available:
@@ -1251,6 +1290,8 @@ class QQGroupFunPlugin(Star):
             to_remove.append(POKE_TOOL)
         if tools.get_tool(AVATAR_TOOL) and not avatar_available:
             to_remove.append(AVATAR_TOOL)
+        if tools.get_tool(RECALL_QUERY_TOOL) and not recall_query_available:
+            to_remove.append(RECALL_QUERY_TOOL)
         if to_remove:
             request.func_tool = copy(tools)
             for name in to_remove:
@@ -1306,6 +1347,17 @@ class QQGroupFunPlugin(Star):
                 )
                 setattr(request, av_marker, True)
 
+        if recall_query_available and request.func_tool.get_tool(RECALL_QUERY_TOOL):
+            rq_marker = "_qqfun_recall_query_hint_added"
+            if not getattr(request, rq_marker, False):
+                request.system_prompt = (request.system_prompt or "") + (
+                    "\nQQ 查撤回记录规则：当群里有人询问“刚才撤回了什么”“某某撤回了什么图/消息”“把刚才撤回的图发出来/私聊发我”时，"
+                    "调用 query_qq_recalled_messages（程序会严格核验身份，仅固定主人、本群群主和群管理员可查，普通成员会被自动拒绝）。"
+                    "默认 send_images='none'：你会直接看到撤回的文字和图片画面，只需用平时口吻如实转述文字和图里画了什么，不要擅自把撤回图发回群里；"
+                    "只有有权查询者明确要求“把撤回的图发出来/发群里”才传 send_images='group'，明确要求“私聊发我”才传 send_images='private'。"
+                )
+                setattr(request, rq_marker, True)
+
         if notice_read_available and request.func_tool.get_tool(GET_NOTICE_TOOL):
             n_marker = "_qqfun_get_notice_hint_added"
             if not getattr(request, n_marker, False):
@@ -1340,7 +1392,7 @@ class QQGroupFunPlugin(Star):
                 setattr(request, q_marker, True)
 
         # 把近期群友身份与进退群变动放入 extra_user_content_parts（不污染系统提示词缓存），帮助模型免 @ 找人。
-        if (like_available or poke_available or avatar_available or admin_available or query_available) and gid:
+        if (like_available or poke_available or avatar_available or recall_query_available or admin_available or query_available) and gid:
             extra_parts = getattr(request, "extra_user_content_parts", None)
             if isinstance(extra_parts, list):
                 previous_part = getattr(request, "_qqfun_recent_speakers_part", None)

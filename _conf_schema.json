@@ -394,5 +394,30 @@
     "type": "int",
     "default": 10,
     "hint": "普通群友连续触发查看头像的最小间隔秒数（范围 0 到 300，默认 10 秒）；固定主人不受冷却限制。"
+  },
+  "recall_archive_enabled": {
+    "description": "启用群撤回图文静默留存（仅主人/群主/管理可查）",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭。开启并配置下方独立群白名单后，白名单群里有人撤回文字或图片时会在本地静默短期留存（不发群刷屏）；只有固定主人、本群群主或管理员询问“刚才撤回了什么”时才可查看。"
+  },
+  "recall_archive_group_whitelist": {
+    "description": "撤回图文留存独立 QQ 群白名单",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "完全独立于其他白名单；只对明确填入的 QQ 群生效，留空时不会留存任何群的撤回内容。"
+  },
+  "recall_archive_retention_hours": {
+    "description": "撤回图文保留时长（小时）",
+    "type": "int",
+    "default": 24,
+    "hint": "超过此时长的撤回日志和图片会自动删除（范围 1 到 720 小时，默认 24 小时）。"
+  },
+  "recall_archive_max_disk_mb": {
+    "description": "撤回留存最大磁盘占用（MB）",
+    "type": "int",
+    "default": 100,
+    "hint": "所有群撤回留存图片与索引总占用上限（范围 10 到 2048 MB，默认 100 MB），超出上限会自动从最旧的开始滚动清理。"
   }
 }
