@@ -46,6 +46,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(schema['preserve_wake_name_in_prompt']['default'])
         self.assertEqual(schema['ad_patrol_instant_trigger_keywords']['default'], [])
         self.assertEqual(schema['ad_patrol_context_size']['default'], 20)
+        self.assertTrue(schema['ad_patrol_first_offense_recall_only']['default'])
+        self.assertEqual(schema['ad_patrol_offense_reset_hours']['default'], 168)
         self.assertEqual(schema['ad_patrol_group_allowed_sites']['default'], [])
         self.assertEqual(schema['ad_patrol_group_custom_rules']['default'], [])
         self.assertTrue(schema['summary_enabled']['default'])

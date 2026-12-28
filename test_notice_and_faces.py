@@ -40,6 +40,7 @@ def make_plugin(config=None, context=None):
         "ad_patrol_interval": 5,
         "ad_patrol_provider_id": "judge-model",
         "ad_patrol_group_whitelist": [GROUP],
+        "_ad_patrol_offense_storage_path": ":memory:",
         "active_reply_timeout_seconds": 20,
     }
     defaults.update(config or {})

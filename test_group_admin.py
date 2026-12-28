@@ -109,6 +109,7 @@ def make_plugin(config=None, context=None):
         "ad_patrol_group_whitelist": [GROUP],
         "ad_patrol_exempt_qqs": ["888888888"],
         "ad_patrol_instant_trigger_keywords": [],
+        "_ad_patrol_offense_storage_path": ":memory:",
         "active_reply_timeout_seconds": 20,
     }
     defaults.update(config or {})
@@ -773,6 +774,7 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
             {
                 "ad_patrol_allowed_sites": allowed,
                 "ad_patrol_instant_trigger_keywords": custom_triggers,
+                "ad_patrol_first_offense_recall_only": False,
             },
             context=ctx,
         )
@@ -844,7 +846,7 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         bot = SimpleNamespace(call_action=AsyncMock(return_value={"status": "ok"}))
-        plugin = make_plugin(context=context)
+        plugin = make_plugin({"ad_patrol_first_offense_recall_only": False}, context=context)
 
         # 依次发 5 条消息：1=主人(豁免)、2=白名单成员(豁免)、3=正常聊天、4=广告消息、5=正常聊天
         msgs = [
@@ -1200,6 +1202,7 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
                 "ad_patrol_group_whitelist": [GROUP],
                 "ad_patrol_allowed_sites": ["demo-allow.cc"],
                 "ad_patrol_interval": 10,
+                "ad_patrol_first_offense_recall_only": False,
             },
             context=ctx,
         )
@@ -1423,6 +1426,228 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         req_member = SimpleNamespace(system_prompt="原人设", func_tool=shared)
         await plugin.prepare_fun_tools(ev_member, req_member)
         self.assertIsNone(req_member.func_tool.get_tool(RECALL_TOOL))
+
+    async def test_ad_patrol_first_offense_recalls_only_then_repeat_bans_and_persists_across_restart(self):
+        """验证首犯强制仅撤回提醒、重启后仍记住并在 7 天内再发触发自主禁言/默认禁言兜底且跨群隔离。"""
+        import os
+        import tempfile
+
+        other_group = "200000088"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store_file = os.path.join(tmpdir, "ad_offense_history.json")
+            judge = SimpleNamespace(
+                text_chat=AsyncMock(
+                    return_value=SimpleNamespace(
+                        completion_text=(
+                            '{"action_needed": true, "reason": "发外部中转站推广", "targets": ['
+                            '{"msg_index": 1, "recall": false, "ban_minutes": 30, "reason": "外部推广外链"}]}'
+                        )
+                    )
+                )
+            )
+            reply_provider = SimpleNamespace(
+                text_chat=AsyncMock(
+                    return_value=SimpleNamespace(completion_text="这次先帮你撤回提醒一下哦，再发就要禁言啦～")
+                )
+            )
+            ctx = SimpleNamespace(
+                get_provider_by_id=lambda pid: judge if pid == "judge-model" else None,
+                get_using_provider_async=AsyncMock(return_value=reply_provider),
+                persona_mgr=SimpleNamespace(
+                    get_default_persona_v3=AsyncMock(return_value={"prompt": "你是温柔的群助手"})
+                ),
+            )
+            bot = SimpleNamespace(call_action=AsyncMock(return_value={"group_name": "测试交流群"}))
+            base_cfg = {
+                "ad_patrol_enabled": True,
+                "ad_patrol_group_whitelist": [GROUP, other_group],
+                "ad_patrol_first_offense_recall_only": True,
+                "ad_patrol_offense_reset_hours": 168,
+                "ban_default_minutes": 10,
+                "ad_patrol_max_ban_minutes": 1440,
+                "_ad_patrol_offense_storage_path": store_file,
+            }
+
+            # 1. 第 1 次违规：即使判断模型给了 ban_minutes=30 且漏写 recall=true，仍强制只撤回不禁言
+            plugin1 = make_plugin(base_cfg, context=ctx)
+            ev1 = make_group_event([Plain("快来用 cheap-relay.ai")], sender=TARGET, role="member", msg_id="9101", bot=bot)
+            plugin1.group_admin.record_group_message(ev1)
+            actions1 = await plugin1.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot, urgent=True)
+            self.assertEqual(len(actions1), 1)
+            self.assertTrue(actions1[0]["recalled"])
+            self.assertEqual(actions1[0]["ban_seconds"], 0)
+            self.assertTrue(actions1[0]["first_offense_warning"])
+            self.assertEqual(actions1[0]["offense_count"], 1)
+            bot.call_action.assert_any_await(action="delete_msg", message_id=9101)
+            ban_calls_1 = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"]
+            self.assertEqual(ban_calls_1, [])
+            self.assertIn("首次违规", reply_provider.text_chat.await_args.kwargs["prompt"])
+            self.assertIn("暂未禁言", reply_provider.text_chat.await_args.kwargs["prompt"])
+            self.assertIn("再发就要禁言", reply_provider.text_chat.await_args.kwargs["prompt"])
+            self.assertTrue(os.path.isfile(store_file))
+
+            # 2. 模拟容器重启后重建插件实例：读取同一持久化文件，7 天内再发广告 -> 撤回并按模型时长禁言 45 分钟
+            bot.call_action.reset_mock()
+            reply_provider.text_chat.reset_mock()
+            judge.text_chat = AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text=(
+                        '{"action_needed": true, "reason": "再次发外部推广", "targets": ['
+                        '{"msg_index": 1, "recall": true, "ban_minutes": 45, "reason": "再次推广外链"}]}'
+                    )
+                )
+            )
+            plugin2 = make_plugin(base_cfg, context=ctx)
+            self.assertEqual(plugin2.group_admin.ad_offenses.count_recent(GROUP, TARGET), 1)
+            ev2 = make_group_event([Plain("还是推荐 cheap-relay.ai")], sender=TARGET, role="member", msg_id="9102", bot=bot)
+            plugin2.group_admin.record_group_message(ev2)
+            actions2 = await plugin2.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot, urgent=True)
+            self.assertEqual(len(actions2), 1)
+            self.assertTrue(actions2[0]["recalled"])
+            self.assertEqual(actions2[0]["ban_seconds"], 45 * 60)
+            self.assertFalse(actions2[0]["first_offense_warning"])
+            self.assertEqual(actions2[0]["offense_count"], 2)
+            # 确认已把历史违规次数告知判断模型
+            self.assertIn("普通成员(待审|已违规1次)", judge.text_chat.await_args.kwargs["prompt"])
+            bot.call_action.assert_any_await(action="delete_msg", message_id=9102)
+            bot.call_action.assert_any_await(
+                action="set_group_ban", group_id=int(GROUP), user_id=int(TARGET), duration=45 * 60
+            )
+            self.assertIn("近期第 2 次发广告", reply_provider.text_chat.await_args.kwargs["prompt"])
+
+            # 3. 第 3 次违规但判断模型忘了给 ban_minutes（返回 0）-> 自动按 ban_default_minutes（10 分钟）兜底禁言
+            bot.call_action.reset_mock()
+            judge.text_chat = AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text=(
+                        '{"action_needed": true, "reason": "屡教不改发广告", "targets": ['
+                        '{"msg_index": 1, "recall": true, "ban_minutes": 0, "reason": "发广告"}]}'
+                    )
+                )
+            )
+            plugin3 = make_plugin(base_cfg, context=ctx)
+            ev3 = make_group_event([Plain("再发一次 cheap-relay.ai")], sender=TARGET, role="member", msg_id="9103", bot=bot)
+            plugin3.group_admin.record_group_message(ev3)
+            actions3 = await plugin3.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot, urgent=True)
+            self.assertEqual(actions3[0]["ban_seconds"], 10 * 60)
+            self.assertEqual(actions3[0]["offense_count"], 3)
+            bot.call_action.assert_any_await(
+                action="set_group_ban", group_id=int(GROUP), user_id=int(TARGET), duration=10 * 60
+            )
+
+            # 4. 跨群隔离：同一用户在另一个群仍视为首次，只撤回不禁言
+            bot.call_action.reset_mock()
+            judge.text_chat = AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text=(
+                        '{"action_needed": true, "reason": "发广告", "targets": ['
+                        '{"msg_index": 1, "recall": true, "ban_minutes": 20, "reason": "发外链"}]}'
+                    )
+                )
+            )
+            ev_other = make_group_event(
+                [Plain("去另一个群发 cheap-relay.ai")], sender=TARGET, role="member", group=other_group, msg_id="9104", bot=bot
+            )
+            plugin3.group_admin.record_group_message(ev_other)
+            actions_other = await plugin3.group_admin.run_ad_patrol(
+                other_group, f"default:GroupMessage:{other_group}", bot, urgent=True
+            )
+            self.assertEqual(len(actions_other), 1)
+            self.assertTrue(actions_other[0]["first_offense_warning"])
+            self.assertEqual(actions_other[0]["ban_seconds"], 0)
+            self.assertEqual(
+                [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"], []
+            )
+
+    async def test_ad_patrol_first_offense_split_burst_counts_once_and_window_expiry_resets(self):
+        """验证首犯拆字连发合并仅算 1 次且不禁言、再犯拆字取最大建议禁言时长，以及 7 天过期重置与永久模式。"""
+        import os
+        import tempfile
+        from .group_admin import AdOffenseStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store_file = os.path.join(tmpdir, "offenses.json")
+            bot = SimpleNamespace(call_action=AsyncMock(return_value={"group_name": "测试交流群"}))
+            reply_provider = SimpleNamespace(
+                text_chat=AsyncMock(return_value=SimpleNamespace(completion_text="拆字发外链先帮你撤啦，再发就禁言咯。"))
+            )
+            judge = SimpleNamespace(
+                text_chat=AsyncMock(
+                    return_value=SimpleNamespace(
+                        completion_text=(
+                            '{"action_needed": true, "reason": "拆字广告", "targets": ['
+                            '{"msg_index": 1, "recall": true, "ban_minutes": 15, "reason": "拆字广告"},'
+                            '{"msg_index": 2, "recall": true, "ban_minutes": 15, "reason": "拆字广告"},'
+                            '{"msg_index": 3, "recall": true, "ban_minutes": 15, "reason": "拆字广告"}]}'
+                        )
+                    )
+                )
+            )
+            ctx = SimpleNamespace(
+                get_provider_by_id=lambda pid: judge if pid == "judge-model" else None,
+                get_using_provider_async=AsyncMock(return_value=reply_provider),
+                persona_mgr=None,
+            )
+            cfg = {
+                "ad_patrol_enabled": True,
+                "ad_patrol_group_whitelist": [GROUP],
+                "ad_patrol_first_offense_recall_only": True,
+                "ad_patrol_offense_reset_hours": 168,
+                "ban_default_minutes": 10,
+                "_ad_patrol_offense_storage_path": store_file,
+            }
+            plugin = make_plugin(cfg, context=ctx)
+            for idx, txt in enumerate(("bad88", ".", "com"), 1):
+                ev = make_group_event([Plain(txt)], sender=TARGET, role="member", msg_id=f"920{idx}", bot=bot)
+                plugin.group_admin.record_group_message(ev)
+
+            # 1. 首犯拆字 3 条：全部撤回，0 禁言，累计次数严格只记 1 次
+            actions = await plugin.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot, urgent=True)
+            self.assertEqual(len(actions), 3)
+            self.assertTrue(all(a["ban_seconds"] == 0 and a["first_offense_warning"] for a in actions))
+            self.assertEqual(plugin.group_admin.ad_offenses.count_recent(GROUP, TARGET), 1)
+            self.assertEqual(
+                [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"], []
+            )
+            self.assertIn("撤回了 3 条拆字广告消息", reply_provider.text_chat.await_args.kwargs["prompt"])
+
+            # 2. 再犯拆字 2 条，前一条 ban_minutes=0、后一条 ban_minutes=25 -> 取最大建议值 25 分钟且只禁言 1 次
+            bot.call_action.reset_mock()
+            judge.text_chat = AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text=(
+                        '{"action_needed": true, "reason": "再次拆字广告", "targets": ['
+                        '{"msg_index": 4, "recall": true, "ban_minutes": 0, "reason": "拆字广告"},'
+                        '{"msg_index": 5, "recall": true, "ban_minutes": 25, "reason": "拆字广告"}]}'
+                    )
+                )
+            )
+            for idx, txt in enumerate(("evil99", ".cc"), 4):
+                ev = make_group_event([Plain(txt)], sender=TARGET, role="member", msg_id=f"920{idx}", bot=bot)
+                plugin.group_admin.record_group_message(ev)
+            actions2 = await plugin.group_admin.run_ad_patrol(GROUP, f"default:GroupMessage:{GROUP}", bot, urgent=True)
+            self.assertEqual(len(actions2), 2)
+            ban_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"]
+            self.assertEqual(len(ban_calls), 1)
+            self.assertEqual(ban_calls[0].kwargs["duration"], 25 * 60)
+            self.assertEqual(plugin.group_admin.ad_offenses.count_recent(GROUP, TARGET), 2)
+
+            # 3. 7 天周期过期与永久模式验证
+            t0 = 1_800_000_000.0
+            store_exp = AdOffenseStore(
+                {"ad_patrol_offense_reset_hours": 168, "_ad_patrol_offense_storage_path": os.path.join(tmpdir, "exp.json")}
+            )
+            self.assertEqual(store_exp.record_offense(GROUP, MEMBER, now=t0), 1)
+            # 167 小时后仍在 7 天窗口内
+            self.assertEqual(store_exp.count_recent(GROUP, MEMBER, now=t0 + 167 * 3600), 1)
+            # 169 小时后已过 7 天，重新归零按首次处理
+            self.assertEqual(store_exp.count_recent(GROUP, MEMBER, now=t0 + 169 * 3600), 0)
+
+            # 设为 0（永久累计）时即使一年后依然记住
+            store_perm = AdOffenseStore(
+                {"ad_patrol_offense_reset_hours": 0, "_ad_patrol_offense_storage_path": os.path.join(tmpdir, "exp.json")}
+            )
+            self.assertEqual(store_perm.count_recent(GROUP, MEMBER, now=t0 + 365 * 86400), 1)
 
 
 if __name__ == "__main__":
