@@ -38,6 +38,12 @@ from .group_admin import (
     normalize_word_list,
 )
 from .group_summary import SUMMARY_TOOL, summary_group_allowed
+from .music_player import (
+    MUSIC_LYRICS_TOOL,
+    MUSIC_PLAY_TOOL,
+    execute_play_music,
+    execute_query_lyrics,
+)
 from .recall_archive import RECALL_QUERY_TOOL, recall_archive_group_allowed
 from .identity import apply_member_info, identify, normalize_qq, render_identity
 from .qq_faces import (
@@ -477,6 +483,7 @@ class QQGroupFunPlugin(Star):
         ModelReplyTrigger.config = self.config
         self._restore_astrna = install_astrna_compat()
         self._like_cooldowns = {}
+        self._music_cooldowns = {}
         self._active_reply_bridge = None
         self._group_chat_context = None
         self.group_admin = GroupAdminService(context, self.config)
@@ -1192,6 +1199,54 @@ class QQGroupFunPlugin(Star):
             group_id=group_id,
         )
 
+    @filter.llm_tool(name=MUSIC_PLAY_TOOL)
+    async def play_qq_music(
+        self,
+        event: AstrMessageEvent,
+        song_name: str,
+        artist: str = "",
+        send_mode: str = "auto",
+    ) -> str:
+        """自然聊天点歌并发送可播放的 QQ 语音（过长或受限时自动降级为真实 MP3 文件；支持多音源按歌名与歌手精准匹配）。
+
+        Args:
+            song_name(string): 歌曲名称（尽量填标准歌名，例如“晴天”“约德尔调”“Represent feat. Kimbara Chieko”）。
+            artist(string): 可选；歌手或乐队名称（若用户提到歌手绰号或外号，可补全标准艺名以提高命中率，例如“周杰伦”“DJ OKAWARI”）。
+            send_mode(string): 发送方式：默认 "auto"（优先发 QQ 语音条，超长或失败自动降级发真实 MP3 文件）；仅当用户明确说“发文件/发MP3文件”时传 "file"。
+        """
+        cooldowns = getattr(self, "_music_cooldowns", None)
+        if cooldowns is None:
+            cooldowns = {}
+            self._music_cooldowns = cooldowns
+        return await execute_play_music(
+            event,
+            self.config,
+            cooldowns,
+            song_name=song_name,
+            artist=artist,
+            send_mode=send_mode,
+        )
+
+    @filter.llm_tool(name=MUSIC_LYRICS_TOOL)
+    async def query_qq_song_lyrics(
+        self,
+        event: AstrMessageEvent,
+        song_name: str,
+        artist: str = "",
+    ) -> str:
+        """只读查询歌曲歌词（不向群里发语音或文件，仅返回清洗后的歌词正文供你回答用户问题或引用歌词）。
+
+        Args:
+            song_name(string): 要查歌词的歌曲名称。
+            artist(string): 可选；歌手名称，有助于区分同名歌曲。
+        """
+        return await execute_query_lyrics(
+            event,
+            self.config,
+            song_name=song_name,
+            artist=artist,
+        )
+
     @filter.on_llm_response(priority=15000)
     async def prevent_unverified_like_claims(self, event, response):
         """在发送前删掉没有 QQ 点赞接口结果支撑的状态话术。"""
@@ -1358,6 +1413,11 @@ class QQGroupFunPlugin(Star):
                 else bool(normalize_qq_list(self.config.get("recall_archive_group_whitelist", [])))
             )
         )
+        music_available = (
+            bool(self.config.get("music_enabled", True))
+            and is_qq
+            and (not gid or _group_allowed(event, self.config))
+        )
 
         to_remove = []
         if tools.get_tool(LIKE_TOOL) and not like_available:
@@ -1380,6 +1440,10 @@ class QQGroupFunPlugin(Star):
             to_remove.append(AVATAR_TOOL)
         if tools.get_tool(RECALL_QUERY_TOOL) and not recall_query_available:
             to_remove.append(RECALL_QUERY_TOOL)
+        if tools.get_tool(MUSIC_PLAY_TOOL) and not music_available:
+            to_remove.append(MUSIC_PLAY_TOOL)
+        if tools.get_tool(MUSIC_LYRICS_TOOL) and not music_available:
+            to_remove.append(MUSIC_LYRICS_TOOL)
         if to_remove:
             request.func_tool = copy(tools)
             for name in to_remove:
@@ -1453,6 +1517,17 @@ class QQGroupFunPlugin(Star):
                     "只有有权查询者明确要求“把撤回的图发出来/发群里”才传 send_images='group'，明确要求“私聊发我”才传 send_images='private'。"
                 )
                 setattr(request, rq_marker, True)
+
+        if music_available and request.func_tool.get_tool(MUSIC_PLAY_TOOL):
+            m_marker = "_qqfun_music_hint_added"
+            if not getattr(request, m_marker, False):
+                request.system_prompt = (request.system_prompt or "") + (
+                    "\nQQ 点歌与查歌词规则：当用户想听歌、点歌、放一首歌时，直接调用 play_qq_music；"
+                    "尽量把歌名和歌手分开准确填入 song_name 与 artist（若用户提了歌手常见昵称或外号，可补全成标准歌手名以提高准确度）；"
+                    "默认 send_mode='auto' 优先发 QQ 语音条，仅当用户明确说“发文件/发MP3”时传 send_mode='file'。"
+                    "若用户只是查歌词或问某句歌词出自哪首歌，调用 query_qq_song_lyrics。根据工具返回的真实结果自然回应，没找到或失败时如实说明，切勿假称已发送。"
+                )
+                setattr(request, m_marker, True)
 
         if notice_read_available and request.func_tool.get_tool(GET_NOTICE_TOOL):
             n_marker = "_qqfun_get_notice_hint_added"

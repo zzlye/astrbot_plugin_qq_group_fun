@@ -64,6 +64,10 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema['recall_archive_group_whitelist']['default'], [])
         self.assertEqual(schema['recall_archive_retention_hours']['default'], 24)
         self.assertEqual(schema['recall_archive_max_disk_mb']['default'], 100)
+        self.assertTrue(schema['music_enabled']['default'])
+        self.assertEqual(schema['music_default_send_mode']['default'], 'voice')
+        self.assertEqual(schema['music_max_voice_seconds']['default'], 360)
+        self.assertEqual(schema['music_cooldown_seconds']['default'], 20)
 
     async def test_request_contents_and_event_unchanged(self):
         event = make_event(OWNER)

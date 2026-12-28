@@ -425,5 +425,30 @@
     "type": "int",
     "default": 100,
     "hint": "所有群撤回留存图片与索引总占用上限（范围 10 到 2048 MB，默认 100 MB），超出上限会自动从最旧的开始滚动清理。"
+  },
+  "music_enabled": {
+    "description": "启用自然点歌与查歌词",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，在群里直接说“我想听某某的某首歌”“放首某首歌”即可自动多音源精准搜歌并优先发 QQ 语音条（超长或受限时自动降级发真实 MP3 文件），也支持自然查歌词。"
+  },
+  "music_default_send_mode": {
+    "description": "点歌默认发送方式",
+    "type": "string",
+    "options": ["voice", "file"],
+    "default": "voice",
+    "hint": "voice=优先发送 QQ 语音条（过长或受限时自动降级为真实 MP3 音频文件）；file=默认直接发送真实 MP3 音频文件。"
+  },
+  "music_max_voice_seconds": {
+    "description": "点歌语音条时长上限（秒）",
+    "type": "int",
+    "default": 360,
+    "hint": "歌曲超过此时长时自动改发真实 MP3 音频文件，避免语音条过长或转换失败（范围 30 到 600 秒，默认 360 秒）。"
+  },
+  "music_cooldown_seconds": {
+    "description": "点歌防刷屏冷却秒数",
+    "type": "int",
+    "default": 20,
+    "hint": "普通群友连续点歌的最小间隔秒数（范围 0 到 300，默认 20 秒）；固定主人不受冷却限制。"
   }
 }
