@@ -197,7 +197,11 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
         ev_dm.message_obj.message.append(Image(file="https://example.com/dm.jpg", url="https://example.com/dm.jpg"))
         ev_dm.is_wake = True
         ev_dm.is_at_or_wake_command = True
-        await plugin.gate_private_chat(ev_dm)
+        with patch(
+            "astrbot_plugin_qq_group_fun.group_admin.fetch_qq_avatar_image",
+            AsyncMock(side_effect=RuntimeError("offline")),
+        ):
+            await plugin.gate_private_chat(ev_dm)
         self.assertTrue(ev_dm.is_stopped())
         self.assertTrue(ev_dm.call_llm)
         fwd_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
@@ -249,6 +253,84 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
         )
         await plugin.prepare_fun_tools(ev_stranger, req_stranger)
         self.assertEqual(req_stranger.extra_user_content_parts, [])
+        await plugin.group_admin.close()
+
+    async def test_group_temp_session_pure_image_and_text_forwarded_with_real_nickname(self):
+        """验证 NapCat 群临时会话（sub_type='group'、带 group_id 且 sender.nickname='临时会话'）发纯图与文字时，均会真实转存图片并以真实昵称转告主人。"""
+        fake_jpg = _sample_jpeg_bytes()
+        expected_b64 = "base64://" + base64.b64encode(fake_jpg).decode("ascii")
+
+        async def fake_action(action, **kw):
+            if action == "get_stranger_info":
+                return {"user_id": int(kw["user_id"]), "nickname": "六花测试号"}
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin(
+            {
+                "owner_qq": OWNER,
+                "bot_aliases": ["小助手"],
+                "private_control_enabled": True,
+                "private_owner_only": True,
+                "private_message_forward_to_owner": True,
+            }
+        )
+
+        # 1. 群临时会话纯图片消息（无任何文字，sender.nickname='临时会话'，带来源 group_id 与 temp_source=0）
+        ev_temp_img = make_private_event("", sender=TARGET, bot=bot)
+        ev_temp_img.message_obj.raw_message.update(
+            {
+                "sub_type": "group",
+                "temp_source": 0,
+                "group_id": 284840486,
+                "sender": {"user_id": int(TARGET), "nickname": "临时会话"},
+                "message": [{"type": "image", "data": {"url": "https://example.com/temp_img.jpg"}}],
+            }
+        )
+        ev_temp_img.message_obj.message = [Image(file="https://example.com/temp_img.jpg", url="https://example.com/temp_img.jpg")]
+        with patch(
+            "astrbot_plugin_qq_group_fun.group_admin.fetch_qq_avatar_image",
+            AsyncMock(return_value=(fake_jpg, "image/jpeg", "https://example.com/temp_img.jpg")),
+        ):
+            await plugin.gate_private_chat(ev_temp_img)
+
+        self.assertTrue(ev_temp_img.is_stopped())
+        self.assertTrue(ev_temp_img.call_llm)
+        fwd_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+        self.assertEqual(len(fwd_calls), 1)
+        self.assertEqual(fwd_calls[0].kwargs["user_id"], int(OWNER))
+        sent_msg = fwd_calls[0].kwargs["message"]
+        self.assertIsInstance(sent_msg, list)
+        self.assertIn("[临时会话]六花测试号", sent_msg[0]["data"]["text"])
+        self.assertIn("[图片]", sent_msg[0]["data"]["text"])
+        self.assertEqual(sent_msg[1], {"type": "image", "data": {"file": expected_b64}})
+
+        # 2. 紧接着群临时会话再发文字 -> 同样立即转发给主人，且后续 read_qq_private_messages 可直接解码 base64 缓存图给模型看
+        bot.call_action.reset_mock()
+        ev_temp_txt = make_private_event("这ai也魔了嘛", sender=TARGET, bot=bot)
+        ev_temp_txt.message_obj.raw_message.update(
+            {
+                "sub_type": "group",
+                "temp_source": 0,
+                "group_id": 284840486,
+                "sender": {"user_id": int(TARGET), "nickname": "临时会话"},
+                "message": [{"type": "text", "data": {"text": "这ai也魔了嘛"}}],
+            }
+        )
+        await plugin.gate_private_chat(ev_temp_txt)
+        fwd_txt = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+        self.assertEqual(len(fwd_txt), 1)
+        self.assertIn("[临时会话]六花测试号", fwd_txt[0].kwargs["message"])
+        self.assertIn("这ai也魔了嘛", fwd_txt[0].kwargs["message"])
+
+        # 主人查看私聊记录（历史接口为空时回退内存缓存并直接附带刚才转存的 base64 图片画面）
+        ev_owner = make_private_event(f"小助手看看{TARGET}发了什么图", sender=OWNER, bot=bot)
+        await plugin.gate_private_chat(ev_owner)
+        res_read = await plugin.read_qq_private_messages(ev_owner, target_qq=TARGET)
+        self.assertTrue(hasattr(res_read, "content"))
+        self.assertEqual(len(res_read.content), 2)
+        self.assertIn("这ai也魔了嘛", res_read.content[0].text)
+        self.assertEqual(res_read.content[1].type, "image")
         await plugin.group_admin.close()
 
     async def test_friend_management_actions_and_owner_protection(self):

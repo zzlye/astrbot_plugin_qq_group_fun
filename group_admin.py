@@ -3949,7 +3949,21 @@ class GroupAdminService:
                         break
                     img_bytes = b""
                     mime = ""
-                    if ref.startswith(("http://", "https://")):
+                    if ref.startswith("base64://"):
+                        try:
+                            img_bytes, mime = _normalize_avatar_bytes(
+                                base64.b64decode(ref[len("base64://"):])
+                            )
+                        except Exception:
+                            continue
+                    elif ref.startswith("data:image/") and ";base64," in ref:
+                        try:
+                            img_bytes, mime = _normalize_avatar_bytes(
+                                base64.b64decode(ref.split(";base64,", 1)[1])
+                            )
+                        except Exception:
+                            continue
+                    elif ref.startswith(("http://", "https://")):
                         try:
                             img_bytes, mime, _ = await fetch_qq_avatar_image([ref], timeout=5.0)
                         except asyncio.CancelledError:
@@ -4087,8 +4101,49 @@ class GroupAdminService:
                 return gid
         return ""
 
+    async def _resolve_private_image_ref(self, ref, comp=None) -> str:
+        """把私聊图片或商城表情转为稳定的 base64://...（优先本地与组件转换，其次公网下载，失败回退原始 URL）。"""
+        s = str(ref or "").strip()
+        if s.startswith("base64://"):
+            return s
+        if s.startswith("data:image/") and ";base64," in s:
+            return "base64://" + s.split(";base64,", 1)[1]
+        lp = _extract_local_file_path(s)
+        if lp:
+            try:
+                img_bytes, mime = _normalize_avatar_bytes(Path(lp).read_bytes())
+                if img_bytes and mime:
+                    return "base64://" + base64.b64encode(img_bytes).decode("ascii")
+            except OSError:
+                pass
+        if comp is not None:
+            converter = getattr(comp, "convert_to_file_path", None)
+            if callable(converter):
+                try:
+                    cpath = await asyncio.wait_for(converter(), timeout=6.0)
+                    clp = _extract_local_file_path(str(cpath or ""))
+                    if clp:
+                        img_bytes, mime = _normalize_avatar_bytes(Path(clp).read_bytes())
+                        if img_bytes and mime:
+                            return "base64://" + base64.b64encode(img_bytes).decode("ascii")
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+        if s.startswith(("http://", "https://")):
+            try:
+                img_bytes, mime, _ = await fetch_qq_avatar_image([s], timeout=8.0)
+                if img_bytes and mime:
+                    return "base64://" + base64.b64encode(img_bytes).decode("ascii")
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.debug("[Q群趣味插件] 下载私信图片转 base64 失败，回退原链接：%s", type(error).__name__)
+            return s
+        return ""
+
     async def record_incoming_private_message(self, event, sender_qq: str) -> None:
-        """记录非主人发来的 QQ 私聊消息；按开关立刻转发给固定主人（零模型消耗，支持附带图片），绝不响应非主人。"""
+        """记录非主人发来的 QQ 私聊/群临时会话消息（含纯图、表情、语音、文件）；按开关立刻转发给固定主人，绝不响应非主人。"""
         uid = normalize_qq(sender_qq)
         owner_qq = normalize_qq(self.config.get("owner_qq", ""))
         if not uid or uid == owner_qq:
@@ -4096,39 +4151,94 @@ class GroupAdminService:
         raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
         if isinstance(raw, dict) and raw.get("post_type") not in (None, "message"):
             return
+
+        bot = getattr(event, "bot", None)
         raw_sender = raw.get("sender") if isinstance(raw, dict) and isinstance(raw.get("sender"), dict) else {}
-        sname = _sanitize_inline_text(
-            raw_sender.get("nickname") or self._known_names.get(uid) or uid, 28
-        )
+        raw_nick = str(raw_sender.get("nickname") or "").strip()
+        # NapCat 临时会话在群名片缺失时会填占位符“临时会话”，不可覆盖真实昵称。
+        if raw_nick in ("临时会话", "N/A", "未知"):
+            raw_nick = ""
+        sname = _sanitize_inline_text(raw_nick or self._known_names.get(uid) or "", 28)
+        if not sname and bot is not None:
+            nick, _ = await query_stranger_info(bot, uid)
+            sname = _sanitize_inline_text(nick or "", 28)
+        sname = sname or uid
         if sname and sname != uid:
             self._known_names[uid] = sname
 
-        # 收集私信里的图片引用，方便转发给主人查看以及后续 read_qq_private_messages 看图。
-        img_refs: list[str] = []
-        seen_imgs: set[str] = set()
+        # 同时从原始 OneBot 消息段与组件列表提取完整摘要与图片/商城表情，杜绝纯图或商城表情被丢弃。
+        chunks: list[str] = []
+        raw_img_candidates: list[tuple[str, object]] = []
+        seen_raw: set[str] = set()
+
+        def _add_img_cand(val: str, comp=None) -> None:
+            u = str(val or "").strip()
+            if u and u not in seen_raw:
+                seen_raw.add(u)
+                raw_img_candidates.append((u, comp))
+
         parts = event.get_messages() if hasattr(event, "get_messages") else []
         for part in parts:
             if isinstance(part, Image):
-                u = str(getattr(part, "url", "") or getattr(part, "file", "") or "").strip()
-                if u and u not in seen_imgs:
-                    seen_imgs.add(u)
-                    img_refs.append(u)
+                u = str(getattr(part, "url", "") or getattr(part, "file", "") or getattr(part, "path", "") or "").strip()
+                _add_img_cand(u, part)
+
         if isinstance(raw, dict) and isinstance(raw.get("message"), list):
             for seg in raw["message"]:
-                if isinstance(seg, dict) and str(seg.get("type") or "").lower() == "image":
-                    sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
-                    u = str(sdata.get("url") or sdata.get("file") or "").strip()
-                    if u and u not in seen_imgs:
-                        seen_imgs.add(u)
-                        img_refs.append(u)
+                if not isinstance(seg, dict):
+                    continue
+                stype = str(seg.get("type") or "").lower()
+                sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                if stype == "text":
+                    t = str(sdata.get("text") or "").strip()
+                    if t:
+                        chunks.append(t)
+                elif stype == "face":
+                    chunks.append(describe_qq_face_id(sdata.get("id")))
+                elif stype == "image":
+                    chunks.append("[图片]")
+                    _add_img_cand(str(sdata.get("url") or sdata.get("file") or "").strip())
+                elif stype == "mface":
+                    summary = _sanitize_inline_text(sdata.get("summary") or "[商城表情]", 24)
+                    chunks.append(summary or "[商城表情]")
+                    if sdata.get("url"):
+                        _add_img_cand(str(sdata.get("url")).strip())
+                elif stype == "record":
+                    chunks.append("[语音]")
+                elif stype == "video":
+                    chunks.append("[视频]")
+                elif stype == "file":
+                    fname = _sanitize_inline_text(sdata.get("file") or sdata.get("name") or "", 40)
+                    chunks.append(f"[文件:{fname}]" if fname else "[文件]")
+                elif stype == "forward":
+                    chunks.append("[合并转发]")
+                elif stype == "reply":
+                    chunks.append("[引用消息]")
+                elif stype in ("json", "xml"):
+                    chunks.append("[卡片消息]")
 
-        body = _extract_plain_summary(event)
+        body = " ".join(chunks).strip()
+        if not body:
+            body = _extract_plain_summary(event)
+            body = (
+                body.replace("[Image]", "[图片]")
+                .replace("[Record]", "[语音]")
+                .replace("[Video]", "[视频]")
+                .replace("[File]", "[文件]")
+            )
         if not body:
             body = str(getattr(event, "message_str", "") or "").strip()[:300]
-        if not body and img_refs:
+        if not body and raw_img_candidates:
             body = "[图片]"
         if not body:
             return
+
+        # 把最多 2 张图片/表情转成稳定 base64://...（失败回退原链接），确保转发给主人与后续看图均可靠。
+        resolved_imgs: list[str] = []
+        for ref, comp in raw_img_candidates[:2]:
+            resolved = await self._resolve_private_image_ref(ref, comp)
+            if resolved:
+                resolved_imgs.append(resolved)
 
         now = time.time()
         entry = {
@@ -4138,7 +4248,7 @@ class GroupAdminService:
             "sender_name": sname,
             "direction": "in",
             "text": _sanitize_inline_text(body, 260),
-            "img_refs": img_refs[:2],
+            "img_refs": resolved_imgs,
         }
         buf = self._private_inbox.setdefault(uid, deque(maxlen=20))
         buf.append(entry)
@@ -4159,7 +4269,11 @@ class GroupAdminService:
 
         is_temp = bool(
             isinstance(raw, dict)
-            and (raw.get("sub_type") == "group" or normalize_qq(raw.get("group_id")))
+            and (
+                raw.get("sub_type") == "group"
+                or raw.get("temp_source") is not None
+                or normalize_qq(raw.get("group_id"))
+            )
         )
         temp_tag = "[临时会话]" if is_temp else ""
         if is_tracked_reply:
@@ -4167,20 +4281,19 @@ class GroupAdminService:
         else:
             header_text = f"【收到私信】{temp_tag}{sname}({uid})：{entry['text']}"
 
-        bot = getattr(event, "bot", None)
         sent_ok = False
         err = ""
-        # 若对方私信里附带了图片，尽量把文字和图片一起转发给主人查看；失败则降级纯文字转发。
-        if img_refs and bot is not None:
+        # 1. 有图时优先合并一条图文私信发给主人；若图文合并失败则分开发文字和图片，绝不丢图。
+        if resolved_imgs and bot is not None:
             segs: list[dict] = [{"type": "text", "data": {"text": header_text}}]
-            for ref in img_refs[:2]:
+            for ref in resolved_imgs:
                 segs.append({"type": "image", "data": {"file": ref}})
             try:
                 res = await asyncio.wait_for(
                     bot.call_action(
                         action="send_private_msg", user_id=int(owner_qq), message=segs
                     ),
-                    timeout=10.0,
+                    timeout=12.0,
                 )
                 if not (
                     isinstance(res, dict)
@@ -4190,12 +4303,41 @@ class GroupAdminService:
                     )
                 ):
                     sent_ok = True
+                else:
+                    err = extract_action_error_text(res) or "图文合并发送失败"
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 err = extract_action_error_text(error) or type(error).__name__
 
-        if not sent_ok:
+            if not sent_ok:
+                txt_ok, txt_err = await _send_private_text_msg(event, owner_qq, header_text)
+                img_ok_any = False
+                for ref in resolved_imgs:
+                    try:
+                        ires = await asyncio.wait_for(
+                            bot.call_action(
+                                action="send_private_msg",
+                                user_id=int(owner_qq),
+                                message=[{"type": "image", "data": {"file": ref}}],
+                            ),
+                            timeout=12.0,
+                        )
+                        if not (
+                            isinstance(ires, dict)
+                            and (
+                                ires.get("status") == "failed"
+                                or (ires.get("retcode") is not None and ires.get("retcode") != 0)
+                            )
+                        ):
+                            img_ok_any = True
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                sent_ok = txt_ok or img_ok_any
+                err = "" if sent_ok else (txt_err or err)
+        else:
             sent_ok, err = await _send_private_text_msg(event, owner_qq, header_text)
 
         if sent_ok:
@@ -4204,16 +4346,18 @@ class GroupAdminService:
                 header_text,
                 peer_qq=uid,
                 peer_name=sname,
-                has_images=bool(img_refs),
+                has_images=bool(resolved_imgs),
                 ts=now,
             )
 
         logger.info(
-            "[Q群趣味插件] 已转发非主人私信给主人：from=%s owner=%s tracked=%s imgs=%s ok=%s err=%s",
+            "[Q群趣味插件] 已转发非主人私信给主人：from=%s(%s) owner=%s temp=%s tracked=%s imgs=%s ok=%s err=%s",
+            sname,
             uid,
             owner_qq,
+            is_temp,
             is_tracked_reply,
-            len(img_refs[:2]),
+            len(resolved_imgs),
             sent_ok,
             err or "-",
         )
@@ -4494,8 +4638,11 @@ class GroupAdminService:
                             for ts, _, _, m in indexed[-cap:]:
                                 sender = m.get("sender") if isinstance(m.get("sender"), dict) else {}
                                 sqq = normalize_qq(sender.get("user_id") or m.get("user_id"))
+                                raw_hist_nick = str(sender.get("nickname") or "").strip()
+                                if raw_hist_nick in ("临时会话", "N/A", "未知"):
+                                    raw_hist_nick = ""
                                 sname = _sanitize_inline_text(
-                                    sender.get("nickname") or self._known_names.get(sqq) or sqq or "未知",
+                                    raw_hist_nick or self._known_names.get(sqq) or sqq or "未知",
                                     28,
                                 )
                                 if sqq == uid and sname and sname != uid:
@@ -4522,6 +4669,10 @@ class GroupAdminService:
                                             u = str(sdata.get("url") or sdata.get("file") or "").strip()
                                             if u:
                                                 imgs.append(u)
+                                        elif stype == "mface":
+                                            chunks.append(_sanitize_inline_text(sdata.get("summary") or "[商城表情]", 24) or "[商城表情]")
+                                            if sdata.get("url"):
+                                                imgs.append(str(sdata.get("url")).strip())
                                         elif stype in ("record", "video", "file", "forward"):
                                             lmap = {"record": "[语音]", "video": "[视频]", "file": "[文件]", "forward": "[合并转发]"}
                                             chunks.append(lmap[stype])
@@ -4572,7 +4723,21 @@ class GroupAdminService:
                         break
                     img_bytes = b""
                     mime = ""
-                    if ref.startswith(("http://", "https://")):
+                    if ref.startswith("base64://"):
+                        try:
+                            img_bytes, mime = _normalize_avatar_bytes(
+                                base64.b64decode(ref[len("base64://"):])
+                            )
+                        except Exception:
+                            continue
+                    elif ref.startswith("data:image/") and ";base64," in ref:
+                        try:
+                            img_bytes, mime = _normalize_avatar_bytes(
+                                base64.b64decode(ref.split(";base64,", 1)[1])
+                            )
+                        except Exception:
+                            continue
+                    elif ref.startswith(("http://", "https://")):
                         try:
                             img_bytes, mime, _ = await fetch_qq_avatar_image([ref], timeout=5.0)
                         except asyncio.CancelledError:

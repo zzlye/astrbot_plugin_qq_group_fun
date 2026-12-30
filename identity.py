@@ -51,7 +51,13 @@ def identify(event, owner_qq: str, recognize_roles: bool = True) -> Identity:
         role = raw_sender.get('role') if recognize_roles else None
         role = role if isinstance(role, str) and role in ('owner', 'admin', 'member') else 'unknown'
     elif kind == 'private':
-        if group or raw.get('group_id') not in (None, '', 0):
+        # 兼容 OneBot 11 / NapCat 群临时会话：message_type='private' 且 sub_type='group' 或含 temp_source，
+        # 此时 raw['group_id'] 仅标识来源群号，event.get_group_id() 仍为空；普通私聊仍严禁夹带 group_id。
+        is_temp_private = (
+            raw.get('sub_type') == 'group'
+            or raw.get('temp_source') is not None
+        )
+        if group or (not is_temp_private and raw.get('group_id') not in (None, '', 0)):
             return unknown
         role = 'not_applicable'
     else:

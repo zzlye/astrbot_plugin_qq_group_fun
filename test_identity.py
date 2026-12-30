@@ -120,6 +120,19 @@ class IdentityTests(unittest.TestCase):
         event.message_obj.raw_message['group_id'] = int(GROUP)
         self.assertFalse(identify(event, OWNER).verified)
 
+    def test_group_temp_private_session_is_verified_as_private(self):
+        """验证 NapCat 群临时会话私聊（sub_type='group' 且带来源 group_id 与 temp_source）可正常核验为私聊。"""
+        event = make_event(MEMBER, '')
+        event.message_obj.raw_message['sub_type'] = 'group'
+        event.message_obj.raw_message['temp_source'] = 0
+        event.message_obj.raw_message['group_id'] = int(GROUP)
+        res = identify(event, OWNER)
+        self.assertTrue(res.verified)
+        self.assertEqual(res.scene, 'private')
+        self.assertEqual(res.sender_qq, MEMBER)
+        self.assertFalse(res.is_owner)
+        self.assertEqual(res.group_role, 'not_applicable')
+
     def test_unknown_message_type_rejected(self):
         event = make_event(OWNER)
         event.message_obj.raw_message['message_type'] = 'forward'
