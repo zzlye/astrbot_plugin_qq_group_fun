@@ -27,8 +27,10 @@ from .group_admin import (
     PRIVATE_OWNER_CONTROL_KEY,
     QUERY_MEMBER_TOOL,
     READ_GROUP_MSGS_TOOL,
+    READ_PRIVATE_MSGS_TOOL,
     RECALL_TOOL,
     SEND_GROUP_MSG_TOOL,
+    SEND_PRIVATE_MSG_TOOL,
     SEND_NOTICE_TOOL,
     SET_CARD_TOOL,
     WHOLE_BAN_TOOL,
@@ -553,10 +555,18 @@ class QQGroupFunPlugin(Star):
             if callable(getattr(event, "stop_event", None)):
                 event.stop_event()
 
-        # 1. 开启“私聊仅限固定主人”且已配置主人 QQ 时，所有非主人私聊一律静默不响应。
+        # 1. 开启“私聊仅限固定主人”且已配置主人 QQ 时，所有非主人私聊一律静默不响应（仅后台收录供主人查阅/回执）。
         if self.config.get("private_owner_only", True) and owner_qq and not identity.is_owner:
             logger.debug("[Q群趣味插件] 拦截非主人 QQ 私聊：sender=%s", identity.sender_qq)
             _suppress_private()
+            try:
+                await self._get_group_admin().record_incoming_private_message(
+                    event, identity.sender_qq
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.debug("[Q群趣味插件] 记录非主人私信失败：%s", type(error).__name__)
             return
 
         # 2. 开启“私聊必须叫机器人称呼才触发”时，句首或句中均未提及称呼则静默拦截。
@@ -1375,6 +1385,48 @@ class QQGroupFunPlugin(Star):
             include_images=True,
         )
 
+    @filter.llm_tool(name=SEND_PRIVATE_MSG_TOOL)
+    async def send_qq_private_message(
+        self,
+        event: AstrMessageEvent,
+        target_qq: str = "",
+        message: str = "",
+        target_name: str = "",
+        group_id: str = "",
+    ) -> str:
+        """替固定主人向指定 QQ 用户发送 QQ 私信（强制身份核验：仅固定主人可用；支持直接填 QQ 号或配合群名按昵称定位，非好友自动尝试共同群临时会话，支持附带 [QQ表情:名称]）。
+
+        Args:
+            target_qq(string): 目标人的 QQ 号（或直接填群昵称）；与 target_name 至少填一项。
+            message(string): 要私信给对方的内容（按当前自然人设口吻写好，可自然附带 QQ 表情标签）。
+            target_name(string): 可选；当主人只说了群友昵称没给 QQ 号时填入对方群昵称/QQ 昵称。
+            group_id(string): 可选；按昵称找人或非好友走群临时会话时可填对方所在的群号或群名关键词，有明确 QQ 号时可留空。
+        """
+        return await self._get_group_admin().execute_send_private_message(
+            event,
+            target_qq=target_qq,
+            message=message,
+            target_name=target_name,
+            group_id=group_id,
+        )
+
+    @filter.llm_tool(name=READ_PRIVATE_MSGS_TOOL)
+    async def read_qq_private_messages(
+        self,
+        event: AstrMessageEvent,
+        target_qq: str = "",
+        limit: int = 10,
+    ) -> str:
+        """只读查看机器人近期与其他 QQ 用户的私信往来记录（仅固定主人可用，方便确认刚才主动私信的人有没有回复及回了什么）。
+
+        Args:
+            target_qq(string): 可选；指定查看某位 QQ 号的私信往来，留空则列出近期全部非主人私信往来。
+            limit(int): 返回最新条数（1到20），默认10。
+        """
+        return await self._get_group_admin().execute_read_private_messages(
+            event, target_qq=target_qq, limit=limit
+        )
+
     @filter.llm_tool(name=AVATAR_TOOL)
     async def get_qq_avatar(
         self,
@@ -1723,6 +1775,10 @@ class QQGroupFunPlugin(Star):
             to_remove.append(SEND_GROUP_MSG_TOOL)
         if tools.get_tool(READ_GROUP_MSGS_TOOL) and not send_group_msg_available:
             to_remove.append(READ_GROUP_MSGS_TOOL)
+        if tools.get_tool(SEND_PRIVATE_MSG_TOOL) and not send_group_msg_available:
+            to_remove.append(SEND_PRIVATE_MSG_TOOL)
+        if tools.get_tool(READ_PRIVATE_MSGS_TOOL) and not send_group_msg_available:
+            to_remove.append(READ_PRIVATE_MSGS_TOOL)
         if tools.get_tool(AVATAR_TOOL) and not avatar_available:
             to_remove.append(AVATAR_TOOL)
         if tools.get_tool(RECALL_QUERY_TOOL) and not recall_query_available:
@@ -1886,6 +1942,8 @@ class QQGroupFunPlugin(Star):
                     "必须调用只读工具 read_qq_group_messages（count 传 0 即可自动完整读取 AstrBot 配置的上下文条数并自动附带最新图片），严禁对主人说“看不到他的聊天内容”，也严禁拿 summarize_qq_group_chat（群聊日报）来代替查看聊天上下文！"
                     "2. 看清群内最新上下文和图片画面后，如需在群里发消息、接话、传话或艾特回复某人，立即调用 send_qq_group_message"
                     "（填入 group_id、结合最新上下文写出的针对性 message，以及可选 reply_message_id 引用原消息与 at_target_qq/at_target_name 真实艾特对方，不要只用戳一戳代替说话）。"
+                    "3. 当固定主人让你给某个 QQ 号或群友发私信（如“给 123456 私信问他……”）时，直接调用 send_qq_private_message"
+                    "（不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗”时调用 read_qq_private_messages 查看。"
                 )
                 setattr(request, sgm_marker, True)
 

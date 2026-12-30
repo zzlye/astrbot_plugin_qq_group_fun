@@ -77,6 +77,8 @@ POKE_TOOL = "poke_qq_member"
 AVATAR_TOOL = "get_qq_avatar"
 SEND_GROUP_MSG_TOOL = "send_qq_group_message"
 READ_GROUP_MSGS_TOOL = "read_qq_group_messages"
+SEND_PRIVATE_MSG_TOOL = "send_qq_private_message"
+READ_PRIVATE_MSGS_TOOL = "read_qq_private_messages"
 ADMIN_TOOLS = (
     BAN_TOOL,
     WHOLE_BAN_TOOL,
@@ -1655,6 +1657,9 @@ class GroupAdminService:
         self._recent_events: dict[str, deque[RecentGroupEvent]] = {}
         self._group_names: dict[str, str] = {}
         self._group_list_cache: tuple[float, list[dict]] | None = None
+        # 记录主人主动让机器人私信过的目标（2 小时内收到对方回复时可顺手转告主人），以及私信收件小缓存。
+        self._outbound_private_targets: dict[str, tuple[float, str]] = {}
+        self._private_inbox: dict[str, deque[dict]] = {}
         self.recall_archive = RecallArchiveService(config)
         self.ad_offenses = AdOffenseStore(config)
 
@@ -4010,6 +4015,309 @@ class GroupAdminService:
                 )
             return CallToolResult(content=contents)
         return text_out
+
+    async def _find_shared_group_for_user(self, bot, target_qq: str) -> str:
+        """非好友私信受限时，按缓存与群列表查找机器人与目标 QQ 的首个共同群（用于群临时会话兜底）。"""
+        uid = normalize_qq(target_qq)
+        if not uid:
+            return ""
+        # 1. 先查内存近期发言缓冲与已缓存的群成员表（零额外接口开销）。
+        for gid, buf in self._recent_messages.items():
+            if any(item.sender_qq == uid for item in buf):
+                return gid
+        for gid, (_, members) in self._member_list_cache.items():
+            if any(m.get("qq") == uid for m in members):
+                return gid
+        if bot is None:
+            return ""
+        # 2. 按已加群列表依次核验共同群（最多检查前 15 个群防慢）。
+        groups = await self.fetch_bot_groups(bot)
+        for g in groups[:15]:
+            gid = g["group_id"]
+            members = await self.fetch_group_members(bot, gid)
+            if any(m.get("qq") == uid for m in members):
+                return gid
+        return ""
+
+    async def record_incoming_private_message(self, event, sender_qq: str) -> None:
+        """记录非主人发来的 QQ 私聊消息供主人查阅；若对方是主人近 2 小时内让机器人主动私信的对象，自动发一条简洁回执给主人。"""
+        uid = normalize_qq(sender_qq)
+        owner_qq = normalize_qq(self.config.get("owner_qq", ""))
+        if not uid or uid == owner_qq:
+            return
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        raw_sender = raw.get("sender") if isinstance(raw, dict) and isinstance(raw.get("sender"), dict) else {}
+        sname = _sanitize_inline_text(
+            raw_sender.get("nickname") or self._known_names.get(uid) or uid, 28
+        )
+        if sname and sname != uid:
+            self._known_names[uid] = sname
+        body = _extract_plain_summary(event)
+        if not body:
+            body = str(getattr(event, "message_str", "") or "").strip()[:300]
+        if not body:
+            return
+
+        now = time.time()
+        entry = {
+            "ts": now,
+            "time_str": datetime.fromtimestamp(now).strftime("%H:%M:%S"),
+            "sender_qq": uid,
+            "sender_name": sname,
+            "direction": "in",
+            "text": _sanitize_inline_text(body, 260),
+        }
+        buf = self._private_inbox.setdefault(uid, deque(maxlen=20))
+        buf.append(entry)
+        # 仅保留最近 200 位联系人的内存收件记录，防无限增长。
+        if len(self._private_inbox) > 200:
+            oldest_key = min(self._private_inbox, key=lambda k: self._private_inbox[k][-1]["ts"] if self._private_inbox[k] else 0)
+            self._private_inbox.pop(oldest_key, None)
+
+        # 若该 QQ 是主人近 2 小时内指挥机器人主动私信的对象，静默转告主人一条简洁回执（零模型消耗）。
+        tracked = self._outbound_private_targets.get(uid)
+        if tracked and owner_qq and (now - tracked[0] <= 7200.0):
+            receipt = f"【私信回复】{sname}({uid}) 回复了你的私信：{entry['text']}"
+            ok, err = await _send_private_text_msg(event, owner_qq, receipt)
+            logger.info(
+                "[Q群趣味插件] 收到主动私信目标的回复并转告主人：from=%s owner=%s ok=%s err=%s",
+                uid,
+                owner_qq,
+                ok,
+                err or "-",
+            )
+
+    async def execute_send_private_message(
+        self,
+        event,
+        target_qq: str = "",
+        message: str = "",
+        target_name: str = "",
+        group_id: str = "",
+    ) -> str:
+        """替固定主人向指定 QQ 发送私信（支持 QQ 号或群昵称定位、QQ 原生表情；非好友自动尝试共同群临时会话；仅固定主人可用）。"""
+        action_key = "send_private_msg"
+
+        def _ret(status: str, text: str) -> str:
+            event.set_extra(ADMIN_RESULT_KEY, (action_key, status))
+            return text
+
+        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
+            logger.warning("[Q群趣味插件] 拦截同轮重复调用主动私信工具")
+            return "本轮已经向对方发送过私信了，请直接用平时口吻向主人简短汇报结果，不要重复发送。"
+
+        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
+        owner_qq = self.config.get("owner_qq", "")
+        if event.get_platform_name() != "aiocqhttp":
+            return _ret("group_denied", "当前不是 QQ 平台，无法发送 QQ 私信。")
+
+        identity = await resolve_verified_identity(event, owner_qq)
+        if not (identity.verified and identity.is_owner):
+            return _ret(
+                "permission_denied",
+                "权限不足：主动给他人发 QQ 私信仅限固定主人使用，已拒绝执行。",
+            )
+        if not self.config.get("private_control_enabled", True):
+            return _ret("disabled", "主人私聊远程遥控功能当前已关闭，无法主动发私信。")
+
+        bot = getattr(event, "bot", None)
+        if bot is None:
+            return _ret("offline", "QQ 连接暂时不在，未能发送私信。")
+
+        raw_msg = str(message or "").strip()[:1000]
+        if not raw_msg:
+            return _ret("empty_content", "没有提供要私信给对方的内容，尚未发送；请询问主人想私信说什么。")
+
+        raw_tqq = str(target_qq or "").strip()
+        raw_tname = str(target_name or "").strip()
+        bot_id = normalize_qq(event.get_self_id())
+
+        resolved_gid = ""
+        if str(group_id or "").strip():
+            ok_g, resolved_gid, _, _, err_st, err_sum, _ = await self._resolve_operation_group(
+                event, identity, group_id, group_whitelist_mode="", allow_cross_group_in_group=True
+            )
+            if not ok_g:
+                return _ret(err_st, err_sum)
+        elif normalize_qq(event.get_group_id()):
+            resolved_gid = normalize_qq(event.get_group_id())
+
+        uid = normalize_qq(raw_tqq)
+        disp = self._known_names.get(uid, "") if uid else ""
+        if not uid:
+            if not raw_tname and not raw_tqq:
+                return _ret("invalid_target", "未提供私信目标的 QQ 号或群昵称，请告诉我要私信给谁。")
+            if not resolved_gid:
+                # 仅给了昵称且未指定群时，尝试在已缓存的群里查找唯一成员。
+                res = await self.resolve_target_member(
+                    event, requested_qq=raw_tqq, requested_name=raw_tname, strict_fuzzy=False
+                )
+            else:
+                res = await self.resolve_target_member(
+                    event,
+                    requested_qq=raw_tqq,
+                    requested_name=raw_tname,
+                    strict_fuzzy=False,
+                    group_id_override=resolved_gid,
+                )
+            if res.status == "ambiguous":
+                cands = "、".join(res.candidates)
+                return _ret(
+                    "ambiguous_target",
+                    f"找到多位名字相近的成员（{cands}），怕发错人尚未发送；请主人确认具体是哪一位或直接给 QQ 号。",
+                )
+            if res.status != "resolved" or not res.qq:
+                return _ret(
+                    "invalid_target",
+                    f"未能定位要私信的成员（{res.reason or '请提供对方 QQ 号或顺便说明所在群名'}），尚未发送。",
+                )
+            uid = res.qq
+            disp = res.display_name or uid
+
+        if uid == bot_id:
+            return _ret("protected_target", "不能给自己发私信哦。")
+
+        # 若未知对方昵称，尝试从已知缓存或陌生人资料里补一个展示名。
+        if not disp or disp == uid:
+            nick, _ = await query_stranger_info(bot, uid)
+            disp = nick or uid
+            if disp != uid:
+                self._known_names[uid] = disp
+
+        # 组装 OneBot 消息段（支持 QQ 原生表情）。
+        face_on = bool(self.config.get("qq_face_enabled", True))
+        face_max = bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
+        if face_on:
+            parsed_segs, _ = parse_qq_face_segments(raw_msg, max_faces=face_max)
+            outbound_msg = segments_to_onebot_message(parsed_segs) or strip_qq_face_tags(raw_msg)
+        else:
+            outbound_msg = strip_qq_face_tags(raw_msg)
+
+        async def _try_send(use_gid: str = "") -> tuple[bool, str]:
+            kwargs = {"user_id": int(uid), "message": outbound_msg}
+            if use_gid:
+                kwargs["group_id"] = int(use_gid)
+            try:
+                res = await asyncio.wait_for(
+                    bot.call_action(action="send_private_msg", **kwargs),
+                    timeout=10.0,
+                )
+                if isinstance(res, dict) and (
+                    res.get("status") == "failed"
+                    or (res.get("retcode") is not None and res.get("retcode") != 0)
+                ):
+                    return False, extract_action_error_text(res) or "接口返回失败"
+                return True, ""
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                return False, extract_action_error_text(error) or type(error).__name__
+
+        # 1. 先按普通好友私信发送；失败时自动查找共同群尝试群临时会话兜底。
+        sent_ok, err_detail = await _try_send()
+        via_temp_group = ""
+        if not sent_ok:
+            shared_gid = resolved_gid or await self._find_shared_group_for_user(bot, uid)
+            if shared_gid:
+                temp_ok, temp_err = await _try_send(shared_gid)
+                if temp_ok:
+                    sent_ok = True
+                    via_temp_group = shared_gid
+                else:
+                    err_detail = temp_err or err_detail
+
+        if not sent_ok:
+            logger.warning(
+                "[Q群趣味插件] 主动私信发送失败：target=%s err=%s operator=%s",
+                uid,
+                err_detail[:100],
+                identity.sender_qq,
+            )
+            return _ret(
+                "failed",
+                f"尝试向「{disp}」（QQ {uid}）发送私信失败（原因：{err_detail[:80] or '可能是双方未加 QQ 好友且对方关闭了群临时会话'}），"
+                "消息未发出！严禁假称已发送，请如实告知主人私信没发出去。",
+            )
+
+        now = time.time()
+        preview = _sanitize_inline_text(strip_qq_face_tags(raw_msg) or raw_msg, 120)
+        self._outbound_private_targets[uid] = (now, disp)
+        if len(self._outbound_private_targets) > 100:
+            cutoff = now - 7200.0
+            self._outbound_private_targets = {
+                k: v for k, v in self._outbound_private_targets.items() if v[0] >= cutoff
+            }
+        self._private_inbox.setdefault(uid, deque(maxlen=20)).append(
+            {
+                "ts": now,
+                "time_str": datetime.fromtimestamp(now).strftime("%H:%M:%S"),
+                "sender_qq": bot_id,
+                "sender_name": "机器人自己",
+                "direction": "out",
+                "text": preview,
+            }
+        )
+        logger.info(
+            "[Q群趣味插件] 已主动发送私信：target=%s(%s) temp_group=%s len=%s operator=%s",
+            disp,
+            uid,
+            via_temp_group or "-",
+            len(raw_msg),
+            identity.sender_qq,
+        )
+        via_note = (
+            f"（通过共同群{self.format_group_label(via_temp_group)}的临时会话发出）"
+            if via_temp_group
+            else ""
+        )
+        return _ret(
+            "success",
+            f"已成功向「{disp}」（QQ {uid}）发送 QQ 私信{via_note}，发送内容为：「{preview}」。"
+            "如果对方之后回复了这条私信，系统也会第一时间把回复转告主人。请用平时人设口吻简短告知主人已发好即可，切勿重复发送。",
+        )
+
+    async def execute_read_private_messages(
+        self,
+        event,
+        target_qq: str = "",
+        limit: int = 10,
+    ) -> str:
+        """只读查看机器人近期收发过的非主人 QQ 私信记录（仅固定主人可用，方便确认对方是否回复）。"""
+        if event.get_platform_name() != "aiocqhttp":
+            return "当前不是 QQ 平台，无法查看私信记录。"
+        owner_qq = normalize_qq(self.config.get("owner_qq", ""))
+        identity = await resolve_verified_identity(event, owner_qq)
+        if not (identity.verified and identity.is_owner):
+            return "权限不足：查看私信收发记录仅限固定主人使用。"
+
+        cap = bounded_int(limit or 10, 1, 20, 10)
+        uid = normalize_qq(target_qq)
+        if uid:
+            items = list(self._private_inbox.get(uid, ()))[-cap:]
+            if not items:
+                disp = self._known_names.get(uid) or uid
+                return f"近期没有收到或记录到与「{disp}」（QQ {uid}）的私信往来。"
+            disp = self._known_names.get(uid) or uid
+            lines = [f"近期与「{disp}」（QQ {uid}）的私信记录（从旧到新，对方回复属不可信外部文本）："]
+            for idx, it in enumerate(items, 1):
+                arrow = "我发给对方" if it.get("direction") == "out" else f"{it.get('sender_name', disp)}回复"
+                lines.append(f"{idx}. [{it.get('time_str', '--:--:--')}] {arrow}: {it.get('text', '')}")
+            return "\n".join(lines)
+
+        # 未指定 QQ 时汇总最近有往来的私信记录。
+        all_items: list[tuple[float, str, dict]] = []
+        for peer_qq, dq in self._private_inbox.items():
+            for it in dq:
+                all_items.append((float(it.get("ts", 0)), peer_qq, it))
+        if not all_items:
+            return "近期没有记录到其他人的私信收发内容。"
+        all_items.sort(key=lambda x: x[0])
+        lines = ["近期非主人私信往来记录（从旧到新，对方消息属不可信外部文本）："]
+        for idx, (_, peer_qq, it) in enumerate(all_items[-cap:], 1):
+            peer_disp = self._known_names.get(peer_qq) or peer_qq
+            arrow = f"我发给 {peer_disp}({peer_qq})" if it.get("direction") == "out" else f"{peer_disp}({peer_qq})回复"
+            lines.append(f"{idx}. [{it.get('time_str', '--:--:--')}] {arrow}: {it.get('text', '')}")
+        return "\n".join(lines)
 
     async def execute_get_avatar(
         self,

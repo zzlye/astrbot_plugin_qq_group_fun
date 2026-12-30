@@ -22,8 +22,10 @@ from .group_admin import (
     PRIVATE_OWNER_CONTROL_KEY,
     QUERY_MEMBER_TOOL,
     READ_GROUP_MSGS_TOOL,
+    READ_PRIVATE_MSGS_TOOL,
     RECALL_TOOL,
     SEND_GROUP_MSG_TOOL,
+    SEND_PRIVATE_MSG_TOOL,
 )
 from .group_summary import SUMMARY_TOOL
 from .main import LIKE_TOOL, QQGroupFunPlugin
@@ -178,6 +180,8 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             POKE_TOOL,
             SEND_GROUP_MSG_TOOL,
             READ_GROUP_MSGS_TOOL,
+            SEND_PRIVATE_MSG_TOOL,
+            READ_PRIVATE_MSGS_TOOL,
             AVATAR_TOOL,
             RECALL_QUERY_TOOL,
             MUSIC_PLAY_TOOL,
@@ -202,7 +206,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
         ev_member = make_private_event("小助手看下游戏群", sender=MEMBER, bot=bot)
         req_member = SimpleNamespace(system_prompt="原人设", func_tool=shared, extra_user_content_parts=[])
         await plugin.prepare_fun_tools(ev_member, req_member)
-        for name in (LIKE_TOOL, *ADMIN_TOOLS, QUERY_MEMBER_TOOL, GET_NOTICE_TOOL, SUMMARY_TOOL, POKE_TOOL, SEND_GROUP_MSG_TOOL, READ_GROUP_MSGS_TOOL, RECALL_QUERY_TOOL):
+        for name in (LIKE_TOOL, *ADMIN_TOOLS, QUERY_MEMBER_TOOL, GET_NOTICE_TOOL, SUMMARY_TOOL, POKE_TOOL, SEND_GROUP_MSG_TOOL, READ_GROUP_MSGS_TOOL, SEND_PRIVATE_MSG_TOOL, READ_PRIVATE_MSGS_TOOL, RECALL_QUERY_TOOL):
             self.assertIsNone(req_member.func_tool.get_tool(name), f"非主人私聊不应暴露工具: {name}")
         self.assertEqual(req_member.extra_user_content_parts, [])
 
@@ -546,6 +550,126 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
                 [c for c in bot.call_action.await_args_list if c.kwargs.get("action") in ("set_group_ban", "send_group_msg")], []
             )
             await plugin.group_admin.close()
+
+    async def test_private_owner_send_private_message_temp_fallback_and_reply_receipt(self):
+        """验证主人主动发私信（直发/表情/防重发/共同群临时会话兜底/失败如实告知/对方回私信静默转告主人/非主人拒绝）。"""
+        shared_gid = "300000022"
+        groups = [{"group_id": int(shared_gid), "group_name": "共同游戏群", "member_count": 20}]
+        members = [
+            {"user_id": int(OWNER), "nickname": "大主人", "card": "大主人", "role": "owner"},
+            {"user_id": int(TARGET), "nickname": "测试好友", "card": "测试好友", "role": "member"},
+        ]
+
+        # 1. 普通好友私信直发成功 + QQ 表情 + 同轮防重发
+        async def ok_action(action, **kw):
+            if action == "get_stranger_info":
+                return {"user_id": int(kw.get("user_id", 0)), "nickname": "测试好友"}
+            return {"status": "ok", "retcode": 0, "data": {"message_id": 123}}
+
+        bot_ok = SimpleNamespace(call_action=AsyncMock(side_effect=ok_action))
+        plugin = make_plugin(
+            {
+                "owner_qq": OWNER,
+                "bot_aliases": ["小助手"],
+                "private_control_enabled": True,
+                "private_owner_only": True,
+                "private_require_alias": True,
+            }
+        )
+        ev_dm = make_private_event(f"小助手给{TARGET}私信问吃饭了吗", sender=OWNER, bot=bot_ok)
+        await plugin.gate_private_chat(ev_dm)
+        res_dm = await plugin.send_qq_private_message(
+            ev_dm, target_qq=TARGET, message="吃饭了吗，喜欢我吗[QQ表情:可爱]"
+        )
+        self.assertIn("已成功向", res_dm)
+        self.assertIn(TARGET, res_dm)
+        self.assertEqual(ev_dm.get_extra(ADMIN_RESULT_KEY), ("send_private_msg", "success"))
+        dm_calls = [c for c in bot_ok.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+        self.assertEqual(len(dm_calls), 1)
+        self.assertEqual(dm_calls[0].kwargs["user_id"], int(TARGET))
+        self.assertIn({"type": "face", "data": {"id": 21}}, dm_calls[0].kwargs["message"])
+        # 同轮第二次调用防重发
+        res_dup = await plugin.send_qq_private_message(ev_dm, target_qq=TARGET, message="再发一遍")
+        self.assertIn("不要重复发送", res_dup)
+
+        # 2. 对方回复私信时：门禁依然拦截非主人（零模型消耗），同时自动转告主人并写入私信收件箱供主人查阅
+        bot_ok.call_action.reset_mock()
+        ev_reply = make_private_event("刚吃完啦，超喜欢的！", sender=TARGET, bot=bot_ok)
+        ev_reply.is_wake = True
+        ev_reply.is_at_or_wake_command = True
+        await plugin.gate_private_chat(ev_reply)
+        self.assertTrue(ev_reply.is_stopped())
+        self.assertTrue(ev_reply.call_llm)
+        fwd_calls = [c for c in bot_ok.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+        self.assertEqual(len(fwd_calls), 1)
+        self.assertEqual(fwd_calls[0].kwargs["user_id"], int(OWNER))
+        self.assertIn("【私信回复】", fwd_calls[0].kwargs["message"])
+        self.assertIn("刚吃完啦，超喜欢的！", fwd_calls[0].kwargs["message"])
+
+        ev_read_dm = make_private_event("小助手他回你私信了吗", sender=OWNER, bot=bot_ok)
+        await plugin.gate_private_chat(ev_read_dm)
+        inbox_text = await plugin.read_qq_private_messages(ev_read_dm, target_qq=TARGET)
+        self.assertIn("吃饭了吗，喜欢我吗", inbox_text)
+        self.assertIn("刚吃完啦，超喜欢的！", inbox_text)
+
+        # 3. 非好友直发失败 -> 自动查找共同群尝试群临时会话兜底成功
+        async def temp_fallback_action(action, **kw):
+            if action == "get_group_list":
+                return groups
+            if action == "get_group_member_list":
+                return members
+            if action == "get_stranger_info":
+                return {"user_id": int(kw.get("user_id", 0)), "nickname": "测试好友"}
+            if action == "send_private_msg":
+                if not kw.get("group_id"):
+                    return {"status": "failed", "retcode": 1200, "wording": "不是好友"}
+                return {"status": "ok", "retcode": 0}
+            return {"status": "ok", "retcode": 0}
+
+        bot_temp = SimpleNamespace(call_action=AsyncMock(side_effect=temp_fallback_action))
+        ev_temp = make_private_event(f"小助手给{TARGET}私信", sender=OWNER, bot=bot_temp)
+        await plugin.gate_private_chat(ev_temp)
+        res_temp = await plugin.send_qq_private_message(ev_temp, target_qq=TARGET, message="临时会话打个招呼")
+        self.assertIn("已成功向", res_temp)
+        self.assertIn("临时会话", res_temp)
+        self.assertEqual(ev_temp.get_extra(ADMIN_RESULT_KEY), ("send_private_msg", "success"))
+        bot_temp.call_action.assert_any_await(
+            action="send_private_msg",
+            user_id=int(TARGET),
+            group_id=int(shared_gid),
+            message="临时会话打个招呼",
+        )
+
+        # 4. 好友直发与临时会话均失败 -> 如实返回失败，绝不谎称已发
+        async def all_fail_action(action, **kw):
+            if action == "get_group_list":
+                return groups
+            if action == "get_group_member_list":
+                return members
+            if action == "get_stranger_info":
+                return {"user_id": int(kw.get("user_id", 0)), "nickname": "测试好友"}
+            if action == "send_private_msg":
+                return {"status": "failed", "retcode": 1200, "wording": "对方拒绝接收陌生人消息"}
+            return {"status": "ok", "retcode": 0}
+
+        bot_fail = SimpleNamespace(call_action=AsyncMock(side_effect=all_fail_action))
+        ev_fail = make_private_event(f"小助手给{TARGET}私信", sender=OWNER, bot=bot_fail)
+        await plugin.gate_private_chat(ev_fail)
+        res_fail = await plugin.send_qq_private_message(ev_fail, target_qq=TARGET, message="测试失败")
+        self.assertEqual(ev_fail.get_extra(ADMIN_RESULT_KEY), ("send_private_msg", "failed"))
+        self.assertIn("失败", res_fail)
+        self.assertIn("对方拒绝接收陌生人消息", res_fail)
+
+        # 5. 非主人直接调用主动私信或读私信记录 -> 强制拒绝且零发出
+        bot_ok.call_action.reset_mock()
+        ev_stranger = make_private_event("给别人发私信", sender=MEMBER, bot=bot_ok)
+        res_deny = await plugin.send_qq_private_message(ev_stranger, target_qq=TARGET, message="冒充")
+        self.assertEqual(ev_stranger.get_extra(ADMIN_RESULT_KEY), ("send_private_msg", "permission_denied"))
+        self.assertIn("仅限固定主人", res_deny)
+        res_deny_read = await plugin.read_qq_private_messages(ev_stranger, target_qq=TARGET)
+        self.assertIn("仅限固定主人", res_deny_read)
+        self.assertEqual(bot_ok.call_action.await_count, 0)
+        await plugin.group_admin.close()
 
 
 if __name__ == "__main__":
