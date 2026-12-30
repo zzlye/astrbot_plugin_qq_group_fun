@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 from PIL import Image as PILImage
 
 from astrbot.api.message_components import Image, Plain, Reply
+from astrbot.core.agent.tool import FunctionTool, ToolSet
 
 from .group_admin import ADMIN_RESULT_KEY
 from .qq_account_ops import resolve_online_status_preset
@@ -221,6 +222,33 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("你好呀看看这张图", res_hist.content[0].text)
         self.assertIn("我发给对方: 收到啦", res_hist.content[0].text)
         self.assertEqual(res_hist.content[1].type, "image")
+
+        # 3. 紧接着主人私聊提问（未引用原消息）时，刚才转告给主人的私信与好友申请会自动注入 extra_user_content_parts，模型不会断片
+        ev_req = make_friend_request_event("100000077", "flag_ctx_1", "加好友测试", bot=bot)
+        await plugin.gate_private_chat(ev_req)
+        ev_owner_followup = make_private_event("小助手你觉得怎么回复他", sender=OWNER, bot=bot)
+        await plugin.gate_private_chat(ev_owner_followup)
+        req_owner = SimpleNamespace(
+            system_prompt="原人设",
+            func_tool=ToolSet(tools=[FunctionTool(name="send_qq_private_message", description="测试", parameters={})]),
+            extra_user_content_parts=[],
+        )
+        await plugin.prepare_fun_tools(ev_owner_followup, req_owner)
+        extra_texts = "\n".join(getattr(p, "text", "") for p in req_owner.extra_user_content_parts)
+        self.assertIn("【收到私信】", extra_texts)
+        self.assertIn("在吗，给你发张截图", extra_texts)
+        self.assertIn("【新的好友申请】", extra_texts)
+        self.assertIn("加好友测试", extra_texts)
+
+        # 非主人私聊绝不能拿到主人转告上下文
+        ev_stranger = make_private_event("小助手怎么回复", sender=MEMBER, bot=bot)
+        req_stranger = SimpleNamespace(
+            system_prompt="原人设",
+            func_tool=ToolSet(tools=[]),
+            extra_user_content_parts=[],
+        )
+        await plugin.prepare_fun_tools(ev_stranger, req_stranger)
+        self.assertEqual(req_stranger.extra_user_content_parts, [])
         await plugin.group_admin.close()
 
     async def test_friend_management_actions_and_owner_protection(self):

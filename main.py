@@ -2063,7 +2063,7 @@ class QQGroupFunPlugin(Star):
                     "3. 当固定主人让你给某个 QQ 号或群友发私信（如“给 123456 私信问他……”）时，直接调用 send_qq_private_message"
                     "（不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗/看看和某某的私聊记录”时调用 read_qq_private_messages 查看。"
                     "4. 你还拥有仅限固定主人使用的 QQ 好友、账号资料与空间工具："
-                    "manage_qq_friends（查/同意/拒绝好友申请、查好友列表、改备注、删好友、私聊戳好友、查资料；若主人让机器人主动加陌生人好友，须如实告知 QQ 协议端不支持主动加好友，只能由对方加你后再同意）、"
+                    "manage_qq_friends（查/同意/拒绝好友申请、查好友列表、改备注、删好友、私聊戳好友、查资料；若主人让机器人主动加陌生人好友，须如实告知 QQ 协议端不支持主动加好友，也不能替对方填写申请理由，只能等对方主动加机器人后再同意或拒绝并可设备注）、"
                     "manage_qq_bot_profile（改机器人 QQ 昵称/个签/在线状态/头像）与 manage_qq_qzone（发/删 QQ 空间说说）。主人明确指令时直接执行并如实反馈结果。"
                 )
                 setattr(request, sgm_marker, True)
@@ -2092,6 +2092,15 @@ class QQGroupFunPlugin(Star):
                     gpart = TextPart(text=groups_hint)
                     extra_parts.append(gpart)
                     request._qqfun_bot_groups_part = gpart
+                prev_notices_part = getattr(request, "_qqfun_owner_notices_part", None)
+                if prev_notices_part is not None and prev_notices_part in extra_parts:
+                    extra_parts.remove(prev_notices_part)
+                request._qqfun_owner_notices_part = None
+                notices_hint = self._get_group_admin().format_owner_forwarded_notices_hint()
+                if notices_hint:
+                    npart = TextPart(text=notices_hint)
+                    extra_parts.append(npart)
+                    request._qqfun_owner_notices_part = npart
 
         # 若开启了“自动附带最新 1 条群公告摘要”，按 5 分钟缓存追加到 extra_user_content_parts（不污染系统提示缓存）。
         if notice_read_available and gid and self.config.get("group_notice_auto_inject", False):

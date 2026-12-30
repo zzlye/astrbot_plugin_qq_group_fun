@@ -325,6 +325,14 @@ class QQAccountOpsService:
                 f"可直接私聊叫我称呼并说“同意/拒绝 {uid} 的好友申请”（同意时也可顺手告诉我备注名）。"
             )
             ok, err = await _send_private_text_msg(event, owner_qq, notice)
+            if ok and self.group_admin is not None:
+                self.group_admin.record_owner_forwarded_notice(
+                    "friend_request",
+                    f"【新的好友申请】{display}({uid})，验证理由：{reason_line}",
+                    peer_qq=uid,
+                    peer_name=display,
+                    ts=now,
+                )
             logger.info(
                 "[Q群趣味插件] 收到好友申请并通知主人：from=%s(%s) flag=%s notify_ok=%s err=%s",
                 display,
