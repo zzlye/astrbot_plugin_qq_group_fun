@@ -552,6 +552,9 @@ class QQGroupFunPlugin(Star):
             if post_type == "request" and raw.get("request_type") == "friend":
                 await self._get_account_ops().handle_friend_request_event(event)
                 return
+            if post_type == "notice" and raw.get("notice_type") == "friend_recall":
+                await self._get_group_admin().handle_private_recall_notice(event)
+                return
             if post_type not in (None, "message"):
                 return
         owner_qq = normalize_qq(self.config.get("owner_qq", ""))
@@ -1849,14 +1852,22 @@ class QQGroupFunPlugin(Star):
             and (not gid or _group_allowed(event, self.config))
         )
         recall_query_available = (
-            bool(self.config.get("recall_archive_enabled", False))
-            and is_qq
+            is_qq
             and (
-                recall_archive_group_allowed(gid, self.config)
+                (
+                    bool(self.config.get("recall_archive_enabled", False))
+                    and recall_archive_group_allowed(gid, self.config)
+                )
                 if gid
                 else (
                     is_private_owner_remote
-                    and bool(normalize_qq_list(self.config.get("recall_archive_group_whitelist", [])))
+                    and (
+                        bool(self.config.get("private_message_forward_to_owner", True))
+                        or (
+                            bool(self.config.get("recall_archive_enabled", False))
+                            and bool(normalize_qq_list(self.config.get("recall_archive_group_whitelist", [])))
+                        )
+                    )
                 )
             )
         )
@@ -2061,7 +2072,7 @@ class QQGroupFunPlugin(Star):
                     "2. 看清群内最新上下文和图片画面后，如需在群里发消息、接话、传话或艾特回复某人，立即调用 send_qq_group_message"
                     "（填入 group_id、结合最新上下文写出的针对性 message，以及可选 reply_message_id 引用原消息与 at_target_qq/at_target_name 真实艾特对方，不要只用戳一戳代替说话）。"
                     "3. 当固定主人让你给某个 QQ 号或群友发私信（如“给 123456 私信问他……”）时，直接调用 send_qq_private_message"
-                    "（不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗/看看和某某的私聊记录”时调用 read_qq_private_messages 查看。"
+                    "（不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗/看看和某某的私聊记录/他私信撤回了什么”时调用 read_qq_private_messages 查看（会自动合并展示对方已撤回的私信原内容与图片，也可调用 query_qq_recalled_messages 且留空 group_id 专查私聊撤回）。"
                     "4. 你还拥有仅限固定主人使用的 QQ 好友、账号资料与空间工具："
                     "manage_qq_friends（查/同意/拒绝好友申请、查好友列表、改备注、删好友、私聊戳好友、查资料；若主人让机器人主动加陌生人好友，须如实告知 QQ 协议端不支持主动加好友，也不能替对方填写申请理由，只能等对方主动加机器人后再同意或拒绝并可设备注）、"
                     "manage_qq_bot_profile（改机器人 QQ 昵称/个签/在线状态/头像）与 manage_qq_qzone（发/删 QQ 空间说说）。主人明确指令时直接执行并如实反馈结果。"

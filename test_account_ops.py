@@ -2,6 +2,7 @@
 
 import base64
 import io
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -222,10 +223,13 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
         ):
             res_hist = await plugin.read_qq_private_messages(ev_owner, target_qq=TARGET, limit=10)
         self.assertTrue(hasattr(res_hist, "content"))
-        self.assertEqual(len(res_hist.content), 2)
+        # 合并协议端历史图(pic.jpg)与本地刚收到的私信图(dm.jpg)，共 1 段文字 + 2 张图片
+        self.assertEqual(len(res_hist.content), 3)
         self.assertIn("你好呀看看这张图", res_hist.content[0].text)
+        self.assertIn("在吗，给你发张截图", res_hist.content[0].text)
         self.assertIn("我发给对方: 收到啦", res_hist.content[0].text)
         self.assertEqual(res_hist.content[1].type, "image")
+        self.assertEqual(res_hist.content[2].type, "image")
 
         # 3. 紧接着主人私聊提问（未引用原消息）时，刚才转告给主人的私信与好友申请会自动注入 extra_user_content_parts，模型不会断片
         ev_req = make_friend_request_event("100000077", "flag_ctx_1", "加好友测试", bot=bot)
@@ -276,7 +280,12 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-        # 1. 群临时会话纯图片消息（无任何文字，sender.nickname='临时会话'，带来源 group_id 与 temp_source=0）
+        # 1. 群临时会话纯图片消息（无任何文字，sender.nickname='临时会话'，带来源 group_id 与 temp_source=0；
+        #    模拟真实情况：event.get_messages() 里 Image.url 与 raw['message'] 里的 URL 有 &amp; 差异，验证绝不重复发成 2 张，且原样保留 GIF 动图字节！）
+        _gbuf = io.BytesIO()
+        PILImage.new("RGB", (32, 32), (80, 180, 220)).save(_gbuf, format="GIF")
+        fake_gif = _gbuf.getvalue()
+        expected_gif_b64 = "base64://" + base64.b64encode(fake_gif).decode("ascii")
         ev_temp_img = make_private_event("", sender=TARGET, bot=bot)
         ev_temp_img.message_obj.raw_message.update(
             {
@@ -284,13 +293,16 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
                 "temp_source": 0,
                 "group_id": 284840486,
                 "sender": {"user_id": int(TARGET), "nickname": "临时会话"},
-                "message": [{"type": "image", "data": {"url": "https://example.com/temp_img.jpg"}}],
+                "message": [{"type": "image", "data": {"url": "https://example.com/temp_img.gif?a=1&amp;b=2"}}],
             }
         )
-        ev_temp_img.message_obj.message = [Image(file="https://example.com/temp_img.jpg", url="https://example.com/temp_img.jpg")]
-        with patch(
-            "astrbot_plugin_qq_group_fun.group_admin.fetch_qq_avatar_image",
-            AsyncMock(return_value=(fake_jpg, "image/jpeg", "https://example.com/temp_img.jpg")),
+        ev_temp_img.message_obj.message = [
+            Image(file="local_alias_name.gif", url="https://example.com/temp_img.gif?a=1&b=2")
+        ]
+        with patch.object(
+            plugin.group_admin,
+            "_download_raw_image_bytes_sync",
+            return_value=(fake_gif, "image/gif"),
         ):
             await plugin.gate_private_chat(ev_temp_img)
 
@@ -301,9 +313,11 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fwd_calls[0].kwargs["user_id"], int(OWNER))
         sent_msg = fwd_calls[0].kwargs["message"]
         self.assertIsInstance(sent_msg, list)
+        # 严格只有 1 段文字 + 1 张原样 GIF 动图（绝不重复发 2 张，也不压扁成静态图）
+        self.assertEqual(len(sent_msg), 2)
         self.assertIn("[临时会话]六花测试号", sent_msg[0]["data"]["text"])
         self.assertIn("[图片]", sent_msg[0]["data"]["text"])
-        self.assertEqual(sent_msg[1], {"type": "image", "data": {"file": expected_b64}})
+        self.assertEqual(sent_msg[1], {"type": "image", "data": {"file": expected_gif_b64}})
 
         # 2. 紧接着群临时会话再发文字 -> 同样立即转发给主人，且后续 read_qq_private_messages 可直接解码 base64 缓存图给模型看
         bot.call_action.reset_mock()
@@ -332,6 +346,138 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("这ai也魔了嘛", res_read.content[0].text)
         self.assertEqual(res_read.content[1].type, "image")
         await plugin.group_admin.close()
+
+    async def test_private_recall_persistence_silent_diff_detection_and_no_double_send(self):
+        """验证：1) 指定共同群发私信只发1次绝不双发；2) 私聊撤回实时转告主人且落盘跨重启不丢；3) 即使协议端未推 friend_recall，读私信历史也能凭差集自动检出【对方已撤回】；4) query_qq_recalled_messages 私聊留空群号可联动查私聊撤回。"""
+        fake_jpg = _sample_jpeg_bytes()
+        with tempfile.TemporaryDirectory() as td:
+            # 1. 指定共同群发私信：一次性带 group_id 发送，严格只发 1 次（杜绝先无群号再有群号双发）
+            async def send_action(action, **kw):
+                if action == "get_group_list":
+                    return [{"group_id": 300000088, "group_name": "游戏群", "member_count": 20}]
+                if action == "get_stranger_info":
+                    return {"user_id": int(kw["user_id"]), "nickname": "六花测试"}
+                if action == "send_private_msg":
+                    return {"status": "ok", "retcode": 0, "data": {"message_id": 50001}}
+                return {"status": "ok", "retcode": 0}
+
+            bot = SimpleNamespace(call_action=AsyncMock(side_effect=send_action))
+            cfg = {
+                "owner_qq": OWNER,
+                "bot_aliases": ["小助手"],
+                "private_control_enabled": True,
+                "private_owner_only": True,
+                "private_message_forward_to_owner": True,
+                "_private_inbox_storage_path": td,
+            }
+            plugin1 = make_plugin(cfg)
+            ev_send = make_private_event("小助手给游戏群的目标发私信", sender=OWNER, bot=bot)
+            await plugin1.gate_private_chat(ev_send)
+            res_send = await plugin1.send_qq_private_message(
+                ev_send, target_qq=TARGET, message="可以加好友吗", group_id="游戏群"
+            )
+            self.assertIn("已成功向", res_send)
+            send_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+            self.assertEqual(len(send_calls), 1)
+            self.assertEqual(send_calls[0].kwargs.get("group_id"), 300000088)
+
+            # 2. 对方通过临时会话发来图片(mid=60001)和一句文字(mid=60002)，随后显式撤回图片(friend_recall=60001)
+            bot.call_action.reset_mock()
+            ev_in_img = make_private_event("", sender=TARGET, bot=bot)
+            ev_in_img.message_obj.message_id = "60001"
+            ev_in_img.message_obj.raw_message.update(
+                {
+                    "message_id": 60001,
+                    "sub_type": "group",
+                    "temp_source": 0,
+                    "group_id": 284840486,
+                    "sender": {"user_id": int(TARGET), "nickname": "临时会话"},
+                    "message": [{"type": "image", "data": {"url": "https://example.com/q.jpg"}}],
+                }
+            )
+            ev_in_img.message_obj.message = [Image(file="https://example.com/q.jpg", url="https://example.com/q.jpg")]
+            with patch(
+                "astrbot_plugin_qq_group_fun.group_admin.fetch_qq_avatar_image",
+                AsyncMock(return_value=(fake_jpg, "image/jpeg", "https://example.com/q.jpg")),
+            ):
+                await plugin1.gate_private_chat(ev_in_img)
+
+            ev_in_txt = make_private_event("这ai也魔了嘛", sender=TARGET, bot=bot)
+            ev_in_txt.message_obj.message_id = "60002"
+            ev_in_txt.message_obj.raw_message.update(
+                {
+                    "message_id": 60002,
+                    "sub_type": "group",
+                    "temp_source": 0,
+                    "group_id": 284840486,
+                    "sender": {"user_id": int(TARGET), "nickname": "临时会话"},
+                    "message": [{"type": "text", "data": {"text": "这ai也魔了嘛"}}],
+                }
+            )
+            await plugin1.gate_private_chat(ev_in_txt)
+            # 模拟 60002 是在 10 秒前收到的，之后被对方静默撤回（超过 3 秒同步保护窗口）
+            for row in plugin1.group_admin._private_inbox[TARGET]:
+                if row.get("message_id") == "60002":
+                    row["ts"] = float(row["ts"]) - 10.0
+            plugin1.group_admin._save_private_inbox()
+
+            # 触发 friend_recall 通知（撤回 60001 图片） -> 立即通知主人【私信撤回】并附原图
+            bot.call_action.reset_mock()
+            ev_recall = make_private_event("", sender=TARGET, bot=bot)
+            ev_recall.message_obj.raw_message = {
+                "post_type": "notice",
+                "notice_type": "friend_recall",
+                "user_id": int(TARGET),
+                "self_id": int(BOT),
+                "message_id": 60001,
+            }
+            await plugin1.gate_private_chat(ev_recall)
+            self.assertTrue(ev_recall.is_stopped())
+            rc_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+            self.assertEqual(len(rc_calls), 1)
+            self.assertEqual(rc_calls[0].kwargs["user_id"], int(OWNER))
+            self.assertIn("【私信撤回】", rc_calls[0].kwargs["message"][0]["data"]["text"])
+            await plugin1.group_admin.close()
+
+            # 3. 模拟 AstrBot 重启（新插件实例加载同一持久化目录）：
+            #    QQ get_friend_msg_history 只剩下 50001（60001 已撤回、60002 没推 friend_recall 也被静默撤回）
+            now_ts = int(__import__("time").time())
+
+            async def hist_action(action, **kw):
+                if action == "get_friend_msg_history":
+                    return {
+                        "messages": [
+                            {
+                                "message_id": 50001,
+                                "time": now_ts - 20,
+                                "real_seq": 1,
+                                "sender": {"user_id": int(BOT), "nickname": "小助手"},
+                                "message": [{"type": "text", "data": {"text": "可以加好友吗"}}],
+                            }
+                        ]
+                    }
+                return {"status": "ok", "retcode": 0}
+
+            bot2 = SimpleNamespace(call_action=AsyncMock(side_effect=hist_action))
+            plugin2 = make_plugin(cfg)
+            ev_owner = make_private_event("小助手她有说什么或撤回什么吗", sender=OWNER, bot=bot2)
+            await plugin2.gate_private_chat(ev_owner)
+
+            # read_qq_private_messages 自动合并本地持久化记录，并凭历史差集把 60001 与 60002 均标成【对方已撤回】且附回原图！
+            res_merged = await plugin2.read_qq_private_messages(ev_owner, target_qq=TARGET)
+            self.assertTrue(hasattr(res_merged, "content"))
+            self.assertEqual(len(res_merged.content), 2)
+            self.assertIn("可以加好友吗", res_merged.content[0].text)
+            self.assertIn("【对方已撤回】", res_merged.content[0].text)
+            self.assertIn("这ai也魔了嘛", res_merged.content[0].text)
+            self.assertEqual(res_merged.content[1].type, "image")
+
+            # query_qq_recalled_messages 私聊留空 group_id 也能直接查到这两条私聊撤回记录与原图！
+            res_qrec = await plugin2.query_qq_recalled_messages(ev_owner, target_qq=TARGET)
+            self.assertTrue(hasattr(res_qrec, "content"))
+            self.assertIn("私聊撤回", res_qrec.content[0].text)
+            self.assertIn("这ai也魔了嘛", res_qrec.content[0].text)
+            await plugin2.group_admin.close()
 
     async def test_friend_management_actions_and_owner_protection(self):
         """验证好友列表筛选、改备注、删好友（保护主人）、私聊戳一戳、查资料与主动加好友如实拒答。"""

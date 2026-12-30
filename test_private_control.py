@@ -467,7 +467,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             # 受 AstrBot group_message_max_cnt=2 控制，只返回最新 2 条（71002 与 71003），不返回旧的 71001
             self.assertIn("这绝对是真人发的", res_ctx.content[0].text)
             self.assertIn("msg_id=71002", res_ctx.content[0].text)
-            self.assertIn("[附带图片: 图1]", res_ctx.content[0].text)
+            self.assertIn("[附带图片: 图1(最新)]", res_ctx.content[0].text)
             self.assertNotIn("msg_id=71001", res_ctx.content[0].text)
             self.assertEqual(res_ctx.content[1].type, "image")
             # 恢复完整默认历史，并验证带着 reply_message_id 引用回复 + 真 @ + QQ 表情 + 顺手戳一下
