@@ -1,0 +1,380 @@
+"""验证好友申请通知、非主人私信全量转告主人、好友全套管理、机器人账号资料与 QQ 空间操作（全限固定主人）。"""
+
+import base64
+import io
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from PIL import Image as PILImage
+
+from astrbot.api.message_components import Image, Plain, Reply
+
+from .group_admin import ADMIN_RESULT_KEY
+from .qq_account_ops import resolve_online_status_preset
+from .test_group_admin import BOT, MEMBER, OWNER, TARGET, make_plugin
+from .test_private_control import make_private_event
+
+
+def _sample_jpeg_bytes() -> bytes:
+    """生成最小有效 JPEG 图片字节，供头像更换、空间配图与私信看图测试使用。"""
+    buf = io.BytesIO()
+    PILImage.new("RGB", (64, 64), (120, 180, 240)).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def make_friend_request_event(user_id: str, flag: str, comment: str, *, bot=None):
+    """构造 OneBot 好友添加申请事件（AstrBot 映射为 FRIEND_MESSAGE/PRIVATE_MESSAGE）。"""
+    raw = {
+        "post_type": "request",
+        "request_type": "friend",
+        "user_id": int(user_id),
+        "self_id": int(BOT),
+        "comment": comment,
+        "flag": flag,
+        "time": 1700001000,
+    }
+    msg_obj = SimpleNamespace(raw_message=raw, message=[], message_id="req-1")
+    ev = SimpleNamespace(
+        message_obj=msg_obj,
+        message_str="",
+        unified_msg_origin=f"default:FriendMessage:{user_id}",
+        is_wake=True,
+        is_at_or_wake_command=True,
+        call_llm=False,
+        _stopped=False,
+        get_platform_name=lambda: "aiocqhttp",
+        get_group_id=lambda: "",
+        get_sender_id=lambda: user_id,
+        get_self_id=lambda: BOT,
+        get_messages=lambda: [],
+        get_extra=lambda key, default=None: None,
+        set_extra=lambda key, value: None,
+        should_call_llm=lambda flag_val: setattr(ev, "call_llm", flag_val),
+        stop_event=lambda: setattr(ev, "_stopped", True),
+        is_stopped=lambda: ev._stopped,
+        bot=bot,
+    )
+    return ev
+
+
+class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_friend_request_notify_and_approve_reject_with_doubt_fallback(self):
+        """验证收到好友申请立即私聊通知主人（附验证理由），主人可查看并同意/拒绝普通与可疑申请。"""
+        doubt_list = [
+            {
+                "flag": "doubt_uid_abc",
+                "uin": 100000099,
+                "nick": "折叠用户",
+                "source": "QQ号搜索",
+                "msg": "加一下聊聊",
+                "time": 1700001200,
+                "type": "doubt",
+            }
+        ]
+
+        async def fake_action(action, **kw):
+            if action == "get_stranger_info":
+                return {"user_id": int(kw["user_id"]), "nickname": "新朋友小明"}
+            if action == "get_doubt_friends_add_request":
+                return doubt_list
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin(
+            {
+                "owner_qq": OWNER,
+                "bot_aliases": ["小助手"],
+                "private_control_enabled": True,
+                "friend_request_notify_owner": True,
+            }
+        )
+
+        # 1. 收到好友申请 -> 阻止 LLM，并立刻私聊通知固定主人（带验证理由）；同 flag 不重复提醒
+        ev_req = make_friend_request_event(TARGET, "flag_9001", "我是群里的小明呀", bot=bot)
+        await plugin.gate_private_chat(ev_req)
+        self.assertTrue(ev_req.is_stopped())
+        self.assertTrue(ev_req.call_llm)
+        notify_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+        self.assertEqual(len(notify_calls), 1)
+        self.assertEqual(notify_calls[0].kwargs["user_id"], int(OWNER))
+        self.assertIn("新朋友小明", notify_calls[0].kwargs["message"])
+        self.assertIn("我是群里的小明呀", notify_calls[0].kwargs["message"])
+
+        # 重复推送同 flag 不再重复发通知
+        await plugin.gate_private_chat(ev_req)
+        notify_calls2 = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+        self.assertEqual(len(notify_calls2), 1)
+
+        # 2. 主人查看待处理好友申请列表（同时展示普通申请与可疑折叠申请）
+        ev_owner = make_private_event("小助手看看有哪些好友申请", sender=OWNER, bot=bot)
+        await plugin.gate_private_chat(ev_owner)
+        res_list = await plugin.manage_qq_friends(ev_owner, action="list_requests")
+        self.assertIn("新朋友小明", res_list)
+        self.assertIn("我是群里的小明呀", res_list)
+        self.assertIn("折叠用户", res_list)
+        self.assertIn("可疑/被过滤申请", res_list)
+
+        # 3. 主人同意普通申请并顺手设备注
+        res_app = await plugin.manage_qq_friends(
+            ev_owner, action="approve_request", target_qq=TARGET, remark="小明同学"
+        )
+        self.assertIn("已成功同意", res_app)
+        self.assertIn("小明同学", res_app)
+        bot.call_action.assert_any_await(
+            action="set_friend_add_request", flag="flag_9001", approve=True, remark="小明同学"
+        )
+
+        # 4. 主人尝试拒绝可疑申请 -> 如实提示协议端仅支持同意
+        res_rej_doubt = await plugin.manage_qq_friends(
+            ev_owner, action="reject_request", target_qq="100000099"
+        )
+        self.assertIn("仅提供同意接口", res_rej_doubt)
+
+        # 5. 主人同意可疑申请并顺手改备注
+        res_app_doubt = await plugin.manage_qq_friends(
+            ev_owner, action="approve_request", target_qq="100000099", remark="可疑转正"
+        )
+        self.assertIn("已成功同意", res_app_doubt)
+        bot.call_action.assert_any_await(
+            action="set_doubt_friends_add_request", flag="doubt_uid_abc", approve=True
+        )
+        bot.call_action.assert_any_await(
+            action="set_friend_remark", user_id="100000099", remark="可疑转正"
+        )
+
+        # 6. 再来一条普通申请 -> 主人拒绝
+        ev_req2 = make_friend_request_event("100000088", "flag_9002", "推广广告", bot=bot)
+        await plugin.gate_private_chat(ev_req2)
+        res_rej = await plugin.manage_qq_friends(ev_owner, action="reject_request", target_qq="100000088")
+        self.assertIn("已拒绝", res_rej)
+        bot.call_action.assert_any_await(
+            action="set_friend_add_request", flag="flag_9002", approve=False
+        )
+        await plugin.group_admin.close()
+
+    async def test_all_unsolicited_private_messages_forwarded_to_owner_with_images_and_history_read(self):
+        """验证任意非主人发私信（含文字与图片）都会静默拦截并第一时间转发给主人，且主人可拉取真实好友历史与看图。"""
+        fake_jpg = _sample_jpeg_bytes()
+
+        async def fake_action(action, **kw):
+            if action == "get_friend_msg_history":
+                return {
+                    "messages": [
+                        {
+                            "time": 1700002001,
+                            "real_seq": 1,
+                            "sender": {"user_id": int(TARGET), "nickname": "路人小美"},
+                            "message": [
+                                {"type": "text", "data": {"text": "你好呀看看这张图"}},
+                                {"type": "image", "data": {"url": "https://example.com/pic.jpg"}},
+                            ],
+                        },
+                        {
+                            "time": 1700002002,
+                            "real_seq": 2,
+                            "sender": {"user_id": int(BOT), "nickname": "小助手"},
+                            "message": [{"type": "text", "data": {"text": "收到啦"}}],
+                        },
+                    ]
+                }
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin(
+            {
+                "owner_qq": OWNER,
+                "bot_aliases": ["小助手"],
+                "private_control_enabled": True,
+                "private_owner_only": True,
+                "private_message_forward_to_owner": True,
+            }
+        )
+
+        # 1. 未曾主动私信过的陌生人/好友发来图文私信 -> 静默拦截非主人 + 立即把文字和图片转发给固定主人
+        ev_dm = make_private_event("在吗，给你发张截图", sender=TARGET, bot=bot)
+        ev_dm.message_obj.message.append(Image(file="https://example.com/dm.jpg", url="https://example.com/dm.jpg"))
+        ev_dm.is_wake = True
+        ev_dm.is_at_or_wake_command = True
+        await plugin.gate_private_chat(ev_dm)
+        self.assertTrue(ev_dm.is_stopped())
+        self.assertTrue(ev_dm.call_llm)
+        fwd_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+        self.assertEqual(len(fwd_calls), 1)
+        self.assertEqual(fwd_calls[0].kwargs["user_id"], int(OWNER))
+        sent_msg = fwd_calls[0].kwargs["message"]
+        self.assertIsInstance(sent_msg, list)
+        self.assertIn("【收到私信】", sent_msg[0]["data"]["text"])
+        self.assertIn("在吗，给你发张截图", sent_msg[0]["data"]["text"])
+        self.assertEqual(sent_msg[1], {"type": "image", "data": {"file": "https://example.com/dm.jpg"}})
+
+        # 2. 主人读取与该好友的真实历史私聊记录（走 get_friend_msg_history + 自动附带多模态图片）
+        ev_owner = make_private_event(f"小助手看看和{TARGET}的私聊记录", sender=OWNER, bot=bot)
+        await plugin.gate_private_chat(ev_owner)
+        with patch(
+            "astrbot_plugin_qq_group_fun.group_admin.fetch_qq_avatar_image",
+            AsyncMock(return_value=(fake_jpg, "image/jpeg", "https://example.com/pic.jpg")),
+        ):
+            res_hist = await plugin.read_qq_private_messages(ev_owner, target_qq=TARGET, limit=10)
+        self.assertTrue(hasattr(res_hist, "content"))
+        self.assertEqual(len(res_hist.content), 2)
+        self.assertIn("你好呀看看这张图", res_hist.content[0].text)
+        self.assertIn("我发给对方: 收到啦", res_hist.content[0].text)
+        self.assertEqual(res_hist.content[1].type, "image")
+        await plugin.group_admin.close()
+
+    async def test_friend_management_actions_and_owner_protection(self):
+        """验证好友列表筛选、改备注、删好友（保护主人）、私聊戳一戳、查资料与主动加好友如实拒答。"""
+        friends = [
+            {"user_id": int(OWNER), "nickname": "大主人", "remark": "我的主人"},
+            {"user_id": int(TARGET), "nickname": "阿泽", "remark": "游戏搭子"},
+        ]
+
+        async def fake_action(action, **kw):
+            if action == "get_friend_list":
+                return friends
+            if action == "get_stranger_info":
+                return {"user_id": int(kw["user_id"]), "nickname": "阿泽", "sex": "male", "age": 22, "qqLevel": 35}
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin({"owner_qq": OWNER, "bot_aliases": ["小助手"], "private_control_enabled": True})
+        ev_owner = make_private_event("小助手管理好友", sender=OWNER, bot=bot)
+        await plugin.gate_private_chat(ev_owner)
+
+        # 查好友列表
+        res_fl = await plugin.manage_qq_friends(ev_owner, action="list_friends", query="搭子")
+        self.assertIn("阿泽", res_fl)
+        self.assertIn(TARGET, res_fl)
+
+        # 按昵称/备注改好友备注
+        res_rmk = await plugin.manage_qq_friends(ev_owner, action="set_remark", target_name="游戏搭子", remark="开黑老铁")
+        self.assertIn("开黑老铁", res_rmk)
+        bot.call_action.assert_any_await(action="set_friend_remark", user_id=TARGET, remark="开黑老铁")
+
+        # 私聊戳一戳好友
+        res_pk = await plugin.manage_qq_friends(ev_owner, action="poke_friend", target_qq=TARGET)
+        self.assertIn("戳了一下", res_pk)
+        bot.call_action.assert_any_await(action="friend_poke", user_id=int(TARGET))
+
+        # 查陌生人公开资料
+        res_info = await plugin.manage_qq_friends(ev_owner, action="get_stranger_info", target_qq=TARGET)
+        self.assertIn("阿泽", res_info)
+        self.assertIn("LV.35", res_info)
+
+        # 尝试删主人本人 -> 绝对保护拒绝
+        res_prot = await plugin.manage_qq_friends(ev_owner, action="delete_friend", target_qq=OWNER)
+        self.assertEqual(ev_owner.get_extra(ADMIN_RESULT_KEY), ("friend_delete", "protected_target"))
+        self.assertIn("禁止删除主人", res_prot)
+
+        # 删普通好友（双向删除）
+        res_del = await plugin.manage_qq_friends(ev_owner, action="delete_friend", target_qq=TARGET, both_delete=True)
+        self.assertIn("双向删除", res_del)
+        bot.call_action.assert_any_await(
+            action="delete_friend", user_id=int(TARGET), temp_block=False, temp_both_del=True
+        )
+
+        # 主动加好友 -> 如实说明协议限制绝不撒谎
+        res_add = await plugin.manage_qq_friends(ev_owner, action="add_friend", target_qq=TARGET)
+        self.assertIn("不支持机器人主动", res_add)
+
+        # 非主人调用 -> 强制拒绝且 0 调用
+        bot.call_action.reset_mock()
+        ev_bad = make_private_event("删好友", sender=MEMBER, bot=bot)
+        res_bad = await plugin.manage_qq_friends(ev_bad, action="delete_friend", target_qq=TARGET)
+        self.assertIn("仅限固定主人", res_bad)
+        self.assertEqual(bot.call_action.await_count, 0)
+        await plugin.group_admin.close()
+
+    async def test_bot_profile_and_qzone_operations(self):
+        """验证仅主人修改机器人昵称、个签、在线状态、换头像（含引用图片）及发/删 QQ 空间说说。"""
+        fake_jpg = _sample_jpeg_bytes()
+        expected_b64 = "base64://" + base64.b64encode(fake_jpg).decode("ascii")
+
+        async def fake_action(action, **kw):
+            if action == "get_msg":
+                return {
+                    "message": [{"type": "image", "data": {"url": "https://example.com/new_avatar.jpg"}}]
+                }
+            if action == "send_qzone_msg":
+                return {"tid": "qz_tid_12345"}
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin({"owner_qq": OWNER, "bot_aliases": ["小助手"], "private_control_enabled": True})
+        ev_owner = make_private_event("小助手改资料", sender=OWNER, bot=bot)
+        await plugin.gate_private_chat(ev_owner)
+
+        # 1. 改昵称、改个签、切换在线状态（支持口语别名与电量）
+        res_nick = await plugin.manage_qq_bot_profile(ev_owner, action="set_nickname", value="新昵称测试")
+        self.assertIn("新昵称测试", res_nick)
+        bot.call_action.assert_any_await(action="set_qq_profile", nickname="新昵称测试")
+
+        res_sig = await plugin.manage_qq_bot_profile(ev_owner, action="set_signature", value="今天也很开心")
+        self.assertIn("今天也很开心", res_sig)
+        bot.call_action.assert_any_await(action="set_self_longnick", longNick="今天也很开心")
+
+        self.assertEqual(resolve_online_status_preset("摸鱼"), ("摸鱼中", 10, 1300))
+        res_st = await plugin.manage_qq_bot_profile(ev_owner, action="set_online_status", value="摸鱼")
+        self.assertIn("摸鱼中", res_st)
+        bot.call_action.assert_any_await(
+            action="set_online_status", status=10, ext_status=1300, battery_status=100
+        )
+
+        res_bat = await plugin.manage_qq_bot_profile(ev_owner, action="set_online_status", value="电量", battery=42)
+        self.assertIn("42%", res_bat)
+        bot.call_action.assert_any_await(
+            action="set_online_status", status=10, ext_status=1000, battery_status=42
+        )
+
+        # 2. 引用带图消息更换机器人头像
+        ev_av = make_private_event("小助手换这个头像", sender=OWNER, bot=bot)
+        ev_av.message_obj.message.append(Reply(id="66601"))
+        await plugin.gate_private_chat(ev_av)
+        with patch("astrbot_plugin_qq_group_fun.qq_account_ops._is_safe_public_http_url", return_value=True), patch(
+            "astrbot_plugin_qq_group_fun.qq_account_ops.fetch_qq_avatar_image",
+            AsyncMock(return_value=(fake_jpg, "image/jpeg", "https://example.com/new_avatar.jpg")),
+        ):
+            res_av = await plugin.manage_qq_bot_profile(ev_av, action="set_avatar")
+        self.assertIn("更换机器人 QQ 头像", res_av)
+        bot.call_action.assert_any_await(action="set_qq_avatar", file=expected_b64)
+
+        # 3. 发 QQ 空间说说（带图 + 仅好友可见 + 同轮防重发），查列表并自动删最新说说
+        ev_qz = make_private_event("小助手发条说说", sender=OWNER, bot=bot)
+        ev_qz.message_obj.message.append(Image(file="https://example.com/qz1.jpg", url="https://example.com/qz1.jpg"))
+        await plugin.gate_private_chat(ev_qz)
+        with patch("astrbot_plugin_qq_group_fun.qq_account_ops._is_safe_public_http_url", return_value=True), patch(
+            "astrbot_plugin_qq_group_fun.qq_account_ops.fetch_qq_avatar_image",
+            AsyncMock(return_value=(fake_jpg, "image/jpeg", "https://example.com/qz1.jpg")),
+        ):
+            res_pub = await plugin.manage_qq_qzone(
+                ev_qz, action="publish", content="今日份好心情", visibility="friends"
+            )
+            res_pub_dup = await plugin.manage_qq_qzone(
+                ev_qz, action="publish", content="重复发"
+            )
+        self.assertIn("qz_tid_12345", res_pub)
+        self.assertIn("仅好友可见", res_pub)
+        self.assertIn("不要重复发表", res_pub_dup)
+        bot.call_action.assert_any_await(
+            action="send_qzone_msg", content="今日份好心情", images=[expected_b64], ugc_right=4
+        )
+
+        res_recent = await plugin.manage_qq_qzone(ev_owner, action="list_recent")
+        self.assertIn("qz_tid_12345", res_recent)
+
+        res_del_qz = await plugin.manage_qq_qzone(ev_owner, action="delete")
+        self.assertIn("已成功删除", res_del_qz)
+        bot.call_action.assert_any_await(action="delete_qzone_msg", tid="qz_tid_12345")
+
+        # 4. 非主人禁止改资料与发说说
+        bot.call_action.reset_mock()
+        ev_stranger = make_private_event("改昵称发说说", sender=MEMBER, bot=bot)
+        self.assertIn("仅限固定主人", await plugin.manage_qq_bot_profile(ev_stranger, action="set_nickname", value="坏人"))
+        self.assertIn("仅限固定主人", await plugin.manage_qq_qzone(ev_stranger, action="publish", content="乱发"))
+        self.assertEqual(bot.call_action.await_count, 0)
+        await plugin.group_admin.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

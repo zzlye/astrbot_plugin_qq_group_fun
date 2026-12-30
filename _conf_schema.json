@@ -133,6 +133,18 @@
     "default": true,
     "hint": "开启后，固定主人发私聊时也必须在消息里提到“机器人称呼/唤醒词”（句首或句中带都算），未叫称呼的私聊消息静默不响应；若称呼留空则自动沿用 AstrBot 的人名唤醒词。"
   },
+  "friend_request_notify_owner": {
+    "description": "有人加好友时立即私聊通知主人",
+    "type": "bool",
+    "default": true,
+    "hint": "开启且已填写“主人 QQ 号”后，收到新的加好友申请会立刻私聊把申请人、QQ 号与验证理由转发给主人（仅通知好友申请，不通知群相关消息）。"
+  },
+  "private_message_forward_to_owner": {
+    "description": "非主人发来私信时实时转发给主人",
+    "type": "bool",
+    "default": true,
+    "hint": "开启且已填写“主人 QQ 号”后，任何非主人发来私信（含文字与图片）时，机器人仍静默不回复对方，同时立刻把内容转发给主人（仅转发私信，不转发群聊消息）。"
+  },
   "group_notice_enabled": {
     "description": "启用查看群公告",
     "type": "bool",

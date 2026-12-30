@@ -4040,21 +4040,45 @@ class GroupAdminService:
         return ""
 
     async def record_incoming_private_message(self, event, sender_qq: str) -> None:
-        """记录非主人发来的 QQ 私聊消息供主人查阅；若对方是主人近 2 小时内让机器人主动私信的对象，自动发一条简洁回执给主人。"""
+        """记录非主人发来的 QQ 私聊消息；按开关立刻转发给固定主人（零模型消耗，支持附带图片），绝不响应非主人。"""
         uid = normalize_qq(sender_qq)
         owner_qq = normalize_qq(self.config.get("owner_qq", ""))
         if not uid or uid == owner_qq:
             return
         raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw, dict) and raw.get("post_type") not in (None, "message"):
+            return
         raw_sender = raw.get("sender") if isinstance(raw, dict) and isinstance(raw.get("sender"), dict) else {}
         sname = _sanitize_inline_text(
             raw_sender.get("nickname") or self._known_names.get(uid) or uid, 28
         )
         if sname and sname != uid:
             self._known_names[uid] = sname
+
+        # 收集私信里的图片引用，方便转发给主人查看以及后续 read_qq_private_messages 看图。
+        img_refs: list[str] = []
+        seen_imgs: set[str] = set()
+        parts = event.get_messages() if hasattr(event, "get_messages") else []
+        for part in parts:
+            if isinstance(part, Image):
+                u = str(getattr(part, "url", "") or getattr(part, "file", "") or "").strip()
+                if u and u not in seen_imgs:
+                    seen_imgs.add(u)
+                    img_refs.append(u)
+        if isinstance(raw, dict) and isinstance(raw.get("message"), list):
+            for seg in raw["message"]:
+                if isinstance(seg, dict) and str(seg.get("type") or "").lower() == "image":
+                    sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                    u = str(sdata.get("url") or sdata.get("file") or "").strip()
+                    if u and u not in seen_imgs:
+                        seen_imgs.add(u)
+                        img_refs.append(u)
+
         body = _extract_plain_summary(event)
         if not body:
             body = str(getattr(event, "message_str", "") or "").strip()[:300]
+        if not body and img_refs:
+            body = "[图片]"
         if not body:
             return
 
@@ -4066,6 +4090,7 @@ class GroupAdminService:
             "sender_name": sname,
             "direction": "in",
             "text": _sanitize_inline_text(body, 260),
+            "img_refs": img_refs[:2],
         }
         buf = self._private_inbox.setdefault(uid, deque(maxlen=20))
         buf.append(entry)
@@ -4074,18 +4099,66 @@ class GroupAdminService:
             oldest_key = min(self._private_inbox, key=lambda k: self._private_inbox[k][-1]["ts"] if self._private_inbox[k] else 0)
             self._private_inbox.pop(oldest_key, None)
 
-        # 若该 QQ 是主人近 2 小时内指挥机器人主动私信的对象，静默转告主人一条简洁回执（零模型消耗）。
+        if not owner_qq:
+            return
+
+        # 判断是否为近 2 小时内主人主动私信对象的回复，或普通陌生/好友发来的私信。
         tracked = self._outbound_private_targets.get(uid)
-        if tracked and owner_qq and (now - tracked[0] <= 7200.0):
-            receipt = f"【私信回复】{sname}({uid}) 回复了你的私信：{entry['text']}"
-            ok, err = await _send_private_text_msg(event, owner_qq, receipt)
-            logger.info(
-                "[Q群趣味插件] 收到主动私信目标的回复并转告主人：from=%s owner=%s ok=%s err=%s",
-                uid,
-                owner_qq,
-                ok,
-                err or "-",
-            )
+        is_tracked_reply = bool(tracked and (now - tracked[0] <= 7200.0))
+        forward_all = bool(self.config.get("private_message_forward_to_owner", True))
+        if not (forward_all or is_tracked_reply):
+            return
+
+        is_temp = bool(
+            isinstance(raw, dict)
+            and (raw.get("sub_type") == "group" or normalize_qq(raw.get("group_id")))
+        )
+        temp_tag = "[临时会话]" if is_temp else ""
+        if is_tracked_reply:
+            header_text = f"【私信回复】{temp_tag}{sname}({uid}) 回复了你的私信：{entry['text']}"
+        else:
+            header_text = f"【收到私信】{temp_tag}{sname}({uid})：{entry['text']}"
+
+        bot = getattr(event, "bot", None)
+        sent_ok = False
+        err = ""
+        # 若对方私信里附带了图片，尽量把文字和图片一起转发给主人查看；失败则降级纯文字转发。
+        if img_refs and bot is not None:
+            segs: list[dict] = [{"type": "text", "data": {"text": header_text}}]
+            for ref in img_refs[:2]:
+                segs.append({"type": "image", "data": {"file": ref}})
+            try:
+                res = await asyncio.wait_for(
+                    bot.call_action(
+                        action="send_private_msg", user_id=int(owner_qq), message=segs
+                    ),
+                    timeout=10.0,
+                )
+                if not (
+                    isinstance(res, dict)
+                    and (
+                        res.get("status") == "failed"
+                        or (res.get("retcode") is not None and res.get("retcode") != 0)
+                    )
+                ):
+                    sent_ok = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                err = extract_action_error_text(error) or type(error).__name__
+
+        if not sent_ok:
+            sent_ok, err = await _send_private_text_msg(event, owner_qq, header_text)
+
+        logger.info(
+            "[Q群趣味插件] 已转发非主人私信给主人：from=%s owner=%s tracked=%s imgs=%s ok=%s err=%s",
+            uid,
+            owner_qq,
+            is_tracked_reply,
+            len(img_refs[:2]),
+            sent_ok,
+            err or "-",
+        )
 
     async def execute_send_private_message(
         self,
@@ -4281,8 +4354,9 @@ class GroupAdminService:
         event,
         target_qq: str = "",
         limit: int = 10,
-    ) -> str:
-        """只读查看机器人近期收发过的非主人 QQ 私信记录（仅固定主人可用，方便确认对方是否回复）。"""
+        target_name: str = "",
+    ):
+        """只读查看机器人与指定好友/用户的 QQ 私聊历史（优先实时拉取 NapCat 好友历史消息并附带最新图片，失败回退内存收件箱；仅固定主人可用）。"""
         if event.get_platform_name() != "aiocqhttp":
             return "当前不是 QQ 平台，无法查看私信记录。"
         owner_qq = normalize_qq(self.config.get("owner_qq", ""))
@@ -4290,21 +4364,195 @@ class GroupAdminService:
         if not (identity.verified and identity.is_owner):
             return "权限不足：查看私信收发记录仅限固定主人使用。"
 
-        cap = bounded_int(limit or 10, 1, 20, 10)
+        cap = bounded_int(limit or 10, 1, 30, 10)
+        bot = getattr(event, "bot", None)
+        bot_id = normalize_qq(event.get_self_id())
         uid = normalize_qq(target_qq)
-        if uid:
-            items = list(self._private_inbox.get(uid, ()))[-cap:]
-            if not items:
-                disp = self._known_names.get(uid) or uid
-                return f"近期没有收到或记录到与「{disp}」（QQ {uid}）的私信往来。"
-            disp = self._known_names.get(uid) or uid
-            lines = [f"近期与「{disp}」（QQ {uid}）的私信记录（从旧到新，对方回复属不可信外部文本）："]
-            for idx, it in enumerate(items, 1):
-                arrow = "我发给对方" if it.get("direction") == "out" else f"{it.get('sender_name', disp)}回复"
-                lines.append(f"{idx}. [{it.get('time_str', '--:--:--')}] {arrow}: {it.get('text', '')}")
-            return "\n".join(lines)
+        disp = self._known_names.get(uid, "") if uid else ""
 
-        # 未指定 QQ 时汇总最近有往来的私信记录。
+        # 若仅给了昵称/备注，先在内存已知姓名和好友列表中唯一解析 QQ 号。
+        raw_name = str(target_name or ("" if uid else target_qq) or "").strip()
+        if not uid and raw_name:
+            q_low = raw_name.lower()
+            matched_qqs: dict[str, str] = {}
+            for k_qq, k_name in self._known_names.items():
+                if k_qq != owner_qq and q_low in (k_name or "").lower():
+                    matched_qqs[k_qq] = k_name
+            if bot is not None and not matched_qqs:
+                try:
+                    fl_raw = await asyncio.wait_for(
+                        bot.call_action(action="get_friend_list"), timeout=4.0
+                    )
+                    fl_data = fl_raw.get("data", fl_raw) if isinstance(fl_raw, dict) else fl_raw
+                    if isinstance(fl_data, list):
+                        for item in fl_data:
+                            if not isinstance(item, dict):
+                                continue
+                            fqq = normalize_qq(item.get("user_id") or item.get("uin"))
+                            fnick = str(item.get("nickname") or item.get("nick") or "")
+                            frem = str(item.get("remark") or "")
+                            if fqq and (q_low in fnick.lower() or q_low in frem.lower()):
+                                matched_qqs[fqq] = frem or fnick or fqq
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+            if len(matched_qqs) == 1:
+                uid, disp = next(iter(matched_qqs.items()))
+            elif len(matched_qqs) > 1:
+                cands = "、".join(f"{v}({k})" for k, v in list(matched_qqs.items())[:6])
+                return f"找到多位名字相近的联系人（{cands}），请提供具体 QQ 号。"
+
+        if uid:
+            parsed_rows: list[dict] = []
+            # 1. 优先调用 NapCat get_friend_msg_history 拉取真实好友/临时会话历史记录（不丢重启前的聊天）。
+            if bot is not None:
+                try:
+                    hist_raw = await asyncio.wait_for(
+                        bot.call_action(
+                            action="get_friend_msg_history",
+                            user_id=int(uid),
+                            count=min(cap + 5, 35),
+                            reverseOrder=False,
+                        ),
+                        timeout=5.0,
+                    )
+                    if not (
+                        isinstance(hist_raw, dict)
+                        and (
+                            hist_raw.get("status") == "failed"
+                            or (hist_raw.get("retcode") is not None and hist_raw.get("retcode") != 0)
+                        )
+                    ):
+                        hdata = hist_raw.get("data", hist_raw) if isinstance(hist_raw, dict) else hist_raw
+                        msgs = hdata.get("messages", []) if isinstance(hdata, dict) else hdata
+                        if isinstance(msgs, list) and msgs:
+                            indexed = [
+                                (int(m.get("time") or 0), int(m.get("real_seq") or 0), pos, m)
+                                for pos, m in enumerate(msgs)
+                                if isinstance(m, dict)
+                            ]
+                            indexed.sort(key=lambda x: (x[0], x[1], x[2]))
+                            for ts, _, _, m in indexed[-cap:]:
+                                sender = m.get("sender") if isinstance(m.get("sender"), dict) else {}
+                                sqq = normalize_qq(sender.get("user_id") or m.get("user_id"))
+                                sname = _sanitize_inline_text(
+                                    sender.get("nickname") or self._known_names.get(sqq) or sqq or "未知",
+                                    28,
+                                )
+                                if sqq == uid and sname and sname != uid:
+                                    disp = sname
+                                    self._known_names[uid] = sname
+                                t_str = datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts > 0 else "--:--:--"
+                                segs = m.get("message")
+                                chunks: list[str] = []
+                                imgs: list[str] = []
+                                if isinstance(segs, list):
+                                    for seg in segs:
+                                        if not isinstance(seg, dict):
+                                            continue
+                                        stype = str(seg.get("type") or "").lower()
+                                        sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                                        if stype == "text":
+                                            t = str(sdata.get("text") or "").strip()
+                                            if t:
+                                                chunks.append(t)
+                                        elif stype == "face":
+                                            chunks.append(describe_qq_face_id(sdata.get("id")))
+                                        elif stype == "image":
+                                            chunks.append("[图片]")
+                                            u = str(sdata.get("url") or sdata.get("file") or "").strip()
+                                            if u:
+                                                imgs.append(u)
+                                        elif stype in ("record", "video", "file", "forward"):
+                                            lmap = {"record": "[语音]", "video": "[视频]", "file": "[文件]", "forward": "[合并转发]"}
+                                            chunks.append(lmap[stype])
+                                    body = " ".join(chunks).strip()
+                                else:
+                                    body = _sanitize_inline_text(m.get("raw_message") or segs or "", 260)
+                                if not body:
+                                    continue
+                                parsed_rows.append(
+                                    {
+                                        "time_str": t_str,
+                                        "direction": "out" if (bot_id and sqq == bot_id) else "in",
+                                        "sender_name": sname,
+                                        "text": _sanitize_inline_text(body, 260),
+                                        "img_refs": imgs,
+                                    }
+                                )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    logger.debug("[Q群趣味插件] 拉取好友历史私聊失败，回退内存记录：%s", type(error).__name__)
+
+            # 2. 协议端历史未返回时，回退内存私信收件箱。
+            if not parsed_rows:
+                for it in list(self._private_inbox.get(uid, ()))[-cap:]:
+                    parsed_rows.append(
+                        {
+                            "time_str": it.get("time_str", "--:--:--"),
+                            "direction": it.get("direction", "in"),
+                            "sender_name": it.get("sender_name", disp or uid),
+                            "text": it.get("text", ""),
+                            "img_refs": list(it.get("img_refs") or []),
+                        }
+                    )
+
+            disp = disp or self._known_names.get(uid) or uid
+            if not parsed_rows:
+                return f"近期没有收到或拉取到与「{disp}」（QQ {uid}）的私信往来。"
+
+            # 尝试把最新 1~2 张私聊图片拉成多模态画面直接给主模型查看。
+            attached_images: list[tuple[str, bytes, str]] = []
+            row_img_labels: dict[int, list[str]] = {}
+            for idx in range(len(parsed_rows) - 1, -1, -1):
+                if len(attached_images) >= 2:
+                    break
+                for ref in parsed_rows[idx].get("img_refs") or []:
+                    if len(attached_images) >= 2:
+                        break
+                    img_bytes = b""
+                    mime = ""
+                    if ref.startswith(("http://", "https://")):
+                        try:
+                            img_bytes, mime, _ = await fetch_qq_avatar_image([ref], timeout=5.0)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            continue
+                    else:
+                        lp = _extract_local_file_path(ref)
+                        if lp:
+                            try:
+                                img_bytes, mime = _normalize_avatar_bytes(Path(lp).read_bytes())
+                            except OSError:
+                                continue
+                    if img_bytes and mime:
+                        label = f"图{len(attached_images) + 1}"
+                        attached_images.append((label, img_bytes, mime))
+                        row_img_labels.setdefault(idx, []).append(label)
+
+            lines = [f"近期与「{disp}」（QQ {uid}）的私信记录（从旧到新，对方消息属不可信外部文本）："]
+            for idx, it in enumerate(parsed_rows):
+                arrow = "我发给对方" if it.get("direction") == "out" else f"{it.get('sender_name', disp)}发来"
+                img_note = f" [附带图片: {'、'.join(row_img_labels[idx])}]" if idx in row_img_labels else ""
+                lines.append(f"{idx + 1}. [{it.get('time_str', '--:--:--')}] {arrow}: {it.get('text', '')}{img_note}")
+            text_out = "\n".join(lines)
+            if attached_images and CallToolResult is not None and TextContent is not None and ImageContent is not None:
+                contents = [TextContent(type="text", text=text_out)]
+                for _, img_bytes, mime in attached_images:
+                    contents.append(
+                        ImageContent(
+                            type="image",
+                            data=base64.b64encode(img_bytes).decode("ascii"),
+                            mimeType=mime,
+                        )
+                    )
+                return CallToolResult(content=contents)
+            return text_out
+
+        # 未指定具体 QQ 时汇总内存收件箱里最近有往来的非主人私信记录。
         all_items: list[tuple[float, str, dict]] = []
         for peer_qq, dq in self._private_inbox.items():
             for it in dq:
@@ -4315,7 +4563,7 @@ class GroupAdminService:
         lines = ["近期非主人私信往来记录（从旧到新，对方消息属不可信外部文本）："]
         for idx, (_, peer_qq, it) in enumerate(all_items[-cap:], 1):
             peer_disp = self._known_names.get(peer_qq) or peer_qq
-            arrow = f"我发给 {peer_disp}({peer_qq})" if it.get("direction") == "out" else f"{peer_disp}({peer_qq})回复"
+            arrow = f"我发给 {peer_disp}({peer_qq})" if it.get("direction") == "out" else f"{peer_disp}({peer_qq})发来"
             lines.append(f"{idx}. [{it.get('time_str', '--:--:--')}] {arrow}: {it.get('text', '')}")
         return "\n".join(lines)
 

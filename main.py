@@ -51,6 +51,12 @@ from .music_player import (
 )
 from .recall_archive import RECALL_QUERY_TOOL, recall_archive_group_allowed
 from .identity import apply_member_info, identify, normalize_qq, render_identity
+from .qq_account_ops import (
+    MANAGE_BOT_PROFILE_TOOL,
+    MANAGE_FRIENDS_TOOL,
+    MANAGE_QZONE_TOOL,
+    QQAccountOpsService,
+)
 from .qq_faces import (
     build_qq_face_prompt,
     has_qq_face_tag,
@@ -533,12 +539,21 @@ class QQGroupFunPlugin(Star):
         self._active_reply_bridge = None
         self._group_chat_context = None
         self.group_admin = GroupAdminService(context, self.config)
+        self.account_ops = QQAccountOpsService(self.config, self.group_admin)
 
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=sys.maxsize)
     async def gate_private_chat(self, event: AstrMessageEvent):
-        """QQ 私聊门禁与主人遥控唤醒：非主人按开关静默拦截，主人需提及机器人称呼才唤醒并解锁跨群控群。"""
+        """QQ 私聊门禁、好友申请监听与主人遥控唤醒：好友申请与非主人私信实时转告主人，非主人全程静默零消耗。"""
         if event.get_platform_name() != "aiocqhttp":
             return
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw, dict):
+            post_type = raw.get("post_type")
+            if post_type == "request" and raw.get("request_type") == "friend":
+                await self._get_account_ops().handle_friend_request_event(event)
+                return
+            if post_type not in (None, "message"):
+                return
         owner_qq = normalize_qq(self.config.get("owner_qq", ""))
         identity = identify(event, owner_qq, recognize_roles=False)
         if not identity.verified or identity.scene != "private":
@@ -625,6 +640,14 @@ class QQGroupFunPlugin(Star):
             admin = GroupAdminService(getattr(self, "context", None), self.config)
             self.group_admin = admin
         return admin
+
+    def _get_account_ops(self) -> QQAccountOpsService:
+        """延迟兜底获取好友/账号资料/空间操作服务，兼容单测中绕过 __init__ 构造的实例。"""
+        ops = getattr(self, "account_ops", None)
+        if ops is None:
+            ops = QQAccountOpsService(self.config, self._get_group_admin())
+            self.account_ops = ops
+        return ops
 
     @filter.on_astrbot_loaded(priority=-20000)
     async def after_plugins_loaded(self):
@@ -1416,15 +1439,104 @@ class QQGroupFunPlugin(Star):
         event: AstrMessageEvent,
         target_qq: str = "",
         limit: int = 10,
-    ) -> str:
-        """只读查看机器人近期与其他 QQ 用户的私信往来记录（仅固定主人可用，方便确认刚才主动私信的人有没有回复及回了什么）。
+        target_name: str = "",
+    ):
+        """只读查看机器人与其他 QQ 用户的私聊历史记录（优先实时拉取好友历史并附带最新图片；仅固定主人可用）。
 
         Args:
             target_qq(string): 可选；指定查看某位 QQ 号的私信往来，留空则列出近期全部非主人私信往来。
-            limit(int): 返回最新条数（1到20），默认10。
+            limit(int): 返回最新条数（1到30），默认10。
+            target_name(string): 可选；未给 QQ 号时可按好友昵称或备注定位联系人。
         """
         return await self._get_group_admin().execute_read_private_messages(
-            event, target_qq=target_qq, limit=limit
+            event, target_qq=target_qq, limit=limit, target_name=target_name
+        )
+
+    @filter.llm_tool(name=MANAGE_FRIENDS_TOOL)
+    async def manage_qq_friends(
+        self,
+        event: AstrMessageEvent,
+        action: str,
+        target_qq: str = "",
+        target_name: str = "",
+        remark: str = "",
+        query: str = "",
+        both_delete: bool = False,
+    ) -> str:
+        """管理机器人 QQ 好友与好友申请（仅固定主人可用）：查看/同意/拒绝好友申请、查好友列表、改好友备注、删好友、私聊戳好友、查 QQ 公开资料。
+
+        Args:
+            action(string): 操作类型，支持 list_requests（查待处理普通与可疑好友申请）、approve_request（同意好友申请，可附带 remark 备注）、reject_request（拒绝普通好友申请）、list_friends（查好友列表，可用 query 筛选）、set_remark（修改好友备注）、delete_friend（删除好友）、poke_friend（私聊戳一戳好友）、get_stranger_info（查 QQ 公开资料）。注意：协议端不支持机器人主动加陌生人好友。
+            target_qq(string): 可选；目标好友或申请人的 QQ 号。
+            target_name(string): 可选；目标好友或申请人的昵称/备注关键词。
+            remark(string): 可选；同意好友申请时顺手设置的备注，或 set_remark 时的新备注（留空可清空备注）。
+            query(string): 可选；list_friends 时用于筛选好友昵称/备注/QQ 的关键词。
+            both_delete(boolean): 可选；仅 delete_friend 生效，true 表示双向删除，默认 false。
+        """
+        return await self._get_account_ops().execute_manage_friends(
+            event,
+            action=action,
+            target_qq=target_qq,
+            target_name=target_name,
+            remark=remark,
+            query=query,
+            both_delete=both_delete,
+        )
+
+    @filter.llm_tool(name=MANAGE_BOT_PROFILE_TOOL)
+    async def manage_qq_bot_profile(
+        self,
+        event: AstrMessageEvent,
+        action: str,
+        value: str = "",
+        battery: int = 100,
+        image_url: str = "",
+    ) -> str:
+        """修改机器人自己的 QQ 账号资料（仅固定主人可用）：改 QQ 昵称、改个性签名、切换在线状态、换头像。
+
+        Args:
+            action(string): 操作类型，支持 set_nickname（改昵称）、set_signature（改个签）、set_online_status（切在线状态，如 在线/Q我吧/离开/忙碌/请勿打扰/隐身/听歌中/摸鱼中/学习中/睡觉中/熬夜中/追剧中/emo中/我的电量 等）、set_avatar（换头像，自动读取主人刚发或引用的图片）。
+            value(string): 对应的新昵称、新个性签名或在线状态名称。
+            battery(int): 可选；切换为“我的电量”状态时的电量百分比（0到100），默认100。
+            image_url(string): 可选；换头像时若主人提供了公网图片链接可填入，直接发图或引用图时留空即可自动读取。
+        """
+        return await self._get_account_ops().execute_manage_bot_profile(
+            event,
+            action=action,
+            value=value,
+            battery=battery,
+            image_url=image_url,
+        )
+
+    @filter.llm_tool(name=MANAGE_QZONE_TOOL)
+    async def manage_qq_qzone(
+        self,
+        event: AstrMessageEvent,
+        action: str,
+        content: str = "",
+        visibility: str = "public",
+        target_uins: str = "",
+        tid: str = "",
+        image_urls: str = "",
+    ) -> str:
+        """管理机器人 QQ 空间说说（仅固定主人可用）：发说说（支持文字与主人附带的最多9张图片及可见权限）、删说说、查近期通过插件发出的说说。
+
+        Args:
+            action(string): 操作类型，支持 publish（发说说）、delete（删说说，不填 tid 默认删刚发出的最新一条）、list_recent（查近期发出的说说列表）。
+            content(string): publish 时的说说正文内容。
+            visibility(string): 可选；可见权限：public（所有人可见，默认）、friends（仅好友可见）、private（仅自己可见）、only_selected（部分好友可见）、hide_selected（部分好友不可见）。
+            target_uins(string): 可选；visibility 为 only_selected 或 hide_selected 时以逗号分隔的 QQ 号列表。
+            tid(string): 可选；delete 时指定要删除的说说 tid，填 latest 或留空默认删刚发的那一条。
+            image_urls(string): 可选；附加的公网图片链接（逗号分隔），主人直接发图或引用图片时会自动附带无需填写。
+        """
+        return await self._get_account_ops().execute_manage_qzone(
+            event,
+            action=action,
+            content=content,
+            visibility=visibility,
+            target_uins=target_uins,
+            tid=tid,
+            image_urls=image_urls,
         )
 
     @filter.llm_tool(name=AVATAR_TOOL)
@@ -1779,6 +1891,12 @@ class QQGroupFunPlugin(Star):
             to_remove.append(SEND_PRIVATE_MSG_TOOL)
         if tools.get_tool(READ_PRIVATE_MSGS_TOOL) and not send_group_msg_available:
             to_remove.append(READ_PRIVATE_MSGS_TOOL)
+        if tools.get_tool(MANAGE_FRIENDS_TOOL) and not send_group_msg_available:
+            to_remove.append(MANAGE_FRIENDS_TOOL)
+        if tools.get_tool(MANAGE_BOT_PROFILE_TOOL) and not send_group_msg_available:
+            to_remove.append(MANAGE_BOT_PROFILE_TOOL)
+        if tools.get_tool(MANAGE_QZONE_TOOL) and not send_group_msg_available:
+            to_remove.append(MANAGE_QZONE_TOOL)
         if tools.get_tool(AVATAR_TOOL) and not avatar_available:
             to_remove.append(AVATAR_TOOL)
         if tools.get_tool(RECALL_QUERY_TOOL) and not recall_query_available:
@@ -1943,7 +2061,10 @@ class QQGroupFunPlugin(Star):
                     "2. 看清群内最新上下文和图片画面后，如需在群里发消息、接话、传话或艾特回复某人，立即调用 send_qq_group_message"
                     "（填入 group_id、结合最新上下文写出的针对性 message，以及可选 reply_message_id 引用原消息与 at_target_qq/at_target_name 真实艾特对方，不要只用戳一戳代替说话）。"
                     "3. 当固定主人让你给某个 QQ 号或群友发私信（如“给 123456 私信问他……”）时，直接调用 send_qq_private_message"
-                    "（不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗”时调用 read_qq_private_messages 查看。"
+                    "（不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗/看看和某某的私聊记录”时调用 read_qq_private_messages 查看。"
+                    "4. 你还拥有仅限固定主人使用的 QQ 好友、账号资料与空间工具："
+                    "manage_qq_friends（查/同意/拒绝好友申请、查好友列表、改备注、删好友、私聊戳好友、查资料；若主人让机器人主动加陌生人好友，须如实告知 QQ 协议端不支持主动加好友，只能由对方加你后再同意）、"
+                    "manage_qq_bot_profile（改机器人 QQ 昵称/个签/在线状态/头像）与 manage_qq_qzone（发/删 QQ 空间说说）。主人明确指令时直接执行并如实反馈结果。"
                 )
                 setattr(request, sgm_marker, True)
 

@@ -30,6 +30,11 @@ from .group_admin import (
 from .group_summary import SUMMARY_TOOL
 from .main import LIKE_TOOL, QQGroupFunPlugin
 from .music_player import MUSIC_LYRICS_TOOL, MUSIC_PLAY_TOOL
+from .qq_account_ops import (
+    MANAGE_BOT_PROFILE_TOOL,
+    MANAGE_FRIENDS_TOOL,
+    MANAGE_QZONE_TOOL,
+)
 from .recall_archive import RECALL_QUERY_TOOL, RecallArchiveService
 from .test_group_admin import (
     BOT,
@@ -182,6 +187,9 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             READ_GROUP_MSGS_TOOL,
             SEND_PRIVATE_MSG_TOOL,
             READ_PRIVATE_MSGS_TOOL,
+            MANAGE_FRIENDS_TOOL,
+            MANAGE_BOT_PROFILE_TOOL,
+            MANAGE_QZONE_TOOL,
             AVATAR_TOOL,
             RECALL_QUERY_TOOL,
             MUSIC_PLAY_TOOL,
@@ -206,7 +214,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
         ev_member = make_private_event("小助手看下游戏群", sender=MEMBER, bot=bot)
         req_member = SimpleNamespace(system_prompt="原人设", func_tool=shared, extra_user_content_parts=[])
         await plugin.prepare_fun_tools(ev_member, req_member)
-        for name in (LIKE_TOOL, *ADMIN_TOOLS, QUERY_MEMBER_TOOL, GET_NOTICE_TOOL, SUMMARY_TOOL, POKE_TOOL, SEND_GROUP_MSG_TOOL, READ_GROUP_MSGS_TOOL, SEND_PRIVATE_MSG_TOOL, READ_PRIVATE_MSGS_TOOL, RECALL_QUERY_TOOL):
+        for name in (LIKE_TOOL, *ADMIN_TOOLS, QUERY_MEMBER_TOOL, GET_NOTICE_TOOL, SUMMARY_TOOL, POKE_TOOL, SEND_GROUP_MSG_TOOL, READ_GROUP_MSGS_TOOL, SEND_PRIVATE_MSG_TOOL, READ_PRIVATE_MSGS_TOOL, MANAGE_FRIENDS_TOOL, MANAGE_BOT_PROFILE_TOOL, MANAGE_QZONE_TOOL, RECALL_QUERY_TOOL):
             self.assertIsNone(req_member.func_tool.get_tool(name), f"非主人私聊不应暴露工具: {name}")
         self.assertEqual(req_member.extra_user_content_parts, [])
 
