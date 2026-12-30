@@ -631,6 +631,168 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.call_action.await_count, 0)
         await plugin.group_admin.close()
 
+    async def test_group_chat_full_owner_account_qzone_cross_group_and_non_owner_awareness(self):
+        """验证任意非白名单 QQ 群聊内：固定主人可发空间动态（含图片&amp;去重不双发）、改资料、查跨群成员/公告/撤回/私聊撤回、跨联系人私信，且提示词明确禁止误说发不了动态；普通群友仍严格裁剪高危工具但知晓自身能力。"""
+        from .group_admin import (
+            AVATAR_TOOL,
+            GET_NOTICE_TOOL,
+            QUERY_MEMBER_TOOL,
+            READ_GROUP_MSGS_TOOL,
+            READ_PRIVATE_MSGS_TOOL,
+            SEND_GROUP_MSG_TOOL,
+            SEND_PRIVATE_MSG_TOOL,
+        )
+        from .qq_account_ops import (
+            MANAGE_BOT_PROFILE_TOOL,
+            MANAGE_FRIENDS_TOOL,
+            MANAGE_QZONE_TOOL,
+        )
+        from .recall_archive import RECALL_QUERY_TOOL
+        from .test_group_admin import make_group_event
+
+        other_group = "300000099"  # 模拟不在群管/撤回白名单的任意交流群
+        recall_group = "300000077"
+        fake_jpg = _sample_jpeg_bytes()
+        expected_b64 = "base64://" + base64.b64encode(fake_jpg).decode("ascii")
+
+        groups = [
+            {"group_id": int(other_group), "group_name": "中转站交流群", "member_count": 100},
+            {"group_id": int(recall_group), "group_name": "游戏同好交流群", "member_count": 50},
+        ]
+        friends = [
+            {"user_id": int(TARGET), "nickname": "六花测试", "remark": "六花花"},
+        ]
+
+        async def fake_action(action, **kw):
+            if action == "get_group_list":
+                return groups
+            if action == "get_friend_list":
+                return friends
+            if action == "get_group_member_list":
+                if int(kw.get("group_id", 0)) == int(recall_group):
+                    return [{"user_id": int(TARGET), "nickname": "六花测试", "card": "六花花", "role": "member"}]
+                return [{"user_id": int(OWNER), "nickname": "主人", "card": "主人", "role": "member"}]
+            if action == "_get_group_notice":
+                return [{"notice_id": "n1", "sender_id": int(OWNER), "publish_time": 1700000000, "message": {"text": "游戏群今晚开黑"}}]
+            if action == "get_stranger_info":
+                return {"user_id": int(kw["user_id"]), "nickname": "六花测试", "sex": "female", "qqLevel": 40}
+            if action == "send_qzone_msg":
+                return {"tid": "grp_qz_tid_999"}
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin(
+            {
+                "owner_qq": OWNER,
+                "bot_aliases": ["小助手"],
+                "private_control_enabled": False,  # 故意关闭私聊遥控开关，验证群聊内主人账号/空间功能照常可用！
+                "group_admin_whitelist": [recall_group],
+                "recall_archive_enabled": True,
+                "recall_archive_group_whitelist": [recall_group],
+                "private_message_forward_to_owner": True,
+            }
+        )
+        # 预置一条私聊撤回记录，验证在非白名单群内主人也能查私聊撤回
+        plugin.group_admin._private_inbox[TARGET] = __import__("collections").deque(
+            [
+                {
+                    "message_id": "pm-rc-1",
+                    "ts": 1700000100.0,
+                    "time_str": "20:10:00",
+                    "sender_qq": TARGET,
+                    "sender_name": "六花花",
+                    "direction": "in",
+                    "text": "私聊里撤回的一句话",
+                    "has_image": False,
+                    "image_files": [],
+                    "img_refs": [],
+                    "recalled": True,
+                    "recalled_at": 1700000105.0,
+                    "recalled_time_str": "20:10:05",
+                }
+            ],
+            maxlen=30,
+        )
+
+        tool_names = (
+            MANAGE_QZONE_TOOL,
+            MANAGE_BOT_PROFILE_TOOL,
+            MANAGE_FRIENDS_TOOL,
+            SEND_GROUP_MSG_TOOL,
+            READ_GROUP_MSGS_TOOL,
+            SEND_PRIVATE_MSG_TOOL,
+            READ_PRIVATE_MSGS_TOOL,
+            QUERY_MEMBER_TOOL,
+            GET_NOTICE_TOOL,
+            AVATAR_TOOL,
+            RECALL_QUERY_TOOL,
+        )
+        shared = ToolSet(tools=[FunctionTool(name=n, description="测试", parameters={}) for n in tool_names])
+
+        # 1. 非白名单群聊内固定主人说话 -> 保留全部账号/空间/跨群/查撤回工具，且注入明确“发动态”正面指引
+        ev_owner_grp = make_group_event([Plain("我是说你也可以发动态")], sender=OWNER, role="member", group=other_group, bot=bot)
+        req_owner = SimpleNamespace(system_prompt="原人设", func_tool=shared, extra_user_content_parts=[])
+        await plugin.prepare_fun_tools(ev_owner_grp, req_owner)
+        for name in tool_names:
+            self.assertIsNotNone(req_owner.func_tool.get_tool(name), f"非白名单群内主人缺少工具: {name}")
+        self.assertIn("发动态", req_owner.system_prompt)
+        self.assertIn("严禁说“自己发不了动态", req_owner.system_prompt)
+
+        # 2. 同一群内普通群友说话 -> 严格裁剪所有主人专用工具与查撤回，但保留简短能力自知避免误称“发不了动态”
+        ev_member_grp = make_group_event([Plain("你能发动态吗")], sender=MEMBER, role="member", group=other_group, bot=bot)
+        req_member = SimpleNamespace(system_prompt="原人设", func_tool=shared, extra_user_content_parts=[])
+        await plugin.prepare_fun_tools(ev_member_grp, req_member)
+        for forbidden in (
+            MANAGE_QZONE_TOOL,
+            MANAGE_BOT_PROFILE_TOOL,
+            MANAGE_FRIENDS_TOOL,
+            SEND_GROUP_MSG_TOOL,
+            READ_GROUP_MSGS_TOOL,
+            SEND_PRIVATE_MSG_TOOL,
+            READ_PRIVATE_MSGS_TOOL,
+            RECALL_QUERY_TOOL,
+        ):
+            self.assertIsNone(req_member.func_tool.get_tool(forbidden), f"普通群友不应获得工具: {forbidden}")
+        self.assertIn("QQ 账号能力说明", req_member.system_prompt)
+        self.assertIn("不要误说自己发不了动态", req_member.system_prompt)
+
+        # 3. 群聊内固定主人带图发空间动态（模拟 raw['message'] 与 Image.url 有 &amp; 差异 -> 严格去重只传 1 张图！）
+        ev_pub = make_group_event([Plain("发一条动态，写群里测试发动态")], sender=OWNER, role="member", group=other_group, bot=bot)
+        ev_pub.message_obj.raw_message["message"] = [
+            {"type": "text", "data": {"text": "发一条动态，写群里测试发动态"}},
+            {"type": "image", "data": {"url": "https://example.com/duck.jpg?a=1&amp;b=2"}},
+        ]
+        ev_pub.message_obj.message.append(Image(file="duck.jpg", url="https://example.com/duck.jpg?a=1&b=2"))
+        with patch("astrbot_plugin_qq_group_fun.qq_account_ops._is_safe_public_http_url", return_value=True), patch(
+            "astrbot_plugin_qq_group_fun.qq_account_ops.fetch_qq_avatar_image",
+            AsyncMock(return_value=(fake_jpg, "image/jpeg", "https://example.com/duck.jpg?a=1&b=2")),
+        ):
+            res_qz = await plugin.manage_qq_qzone(ev_pub, action="publish", content="群里测试发动态")
+        self.assertIn("已成功发表 QQ 空间动态", res_qz)
+        self.assertIn("grp_qz_tid_999", res_qz)
+        bot.call_action.assert_any_await(
+            action="send_qzone_msg", content="群里测试发动态", images=[expected_b64], ugc_right=1
+        )
+
+        # 4. 群聊内固定主人跨群查成员、查公告、查私聊撤回、跨群给非本群好友发私信均正常生效
+        res_mem = await plugin.query_qq_member(ev_owner_grp, query="六花花", group_id="游戏群")
+        self.assertIn(TARGET, res_mem)
+        res_notice = await plugin.get_qq_group_notice(ev_owner_grp, group_id="游戏群")
+        self.assertIn("游戏群今晚开黑", res_notice)
+        res_priv_rc = await plugin.query_qq_recalled_messages(ev_owner_grp, target_name="六花花")
+        self.assertIn("私聊里撤回的一句话", res_priv_rc)
+        res_dm = await plugin.send_qq_private_message(ev_owner_grp, target_name="六花花", message="在吗测试一下")
+        self.assertIn("已成功向", res_dm)
+        dm_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+        self.assertEqual(len(dm_calls), 1)
+        self.assertEqual(dm_calls[0].kwargs["user_id"], int(TARGET))
+        self.assertNotIn("group_id", dm_calls[0].kwargs)  # 非当前群好友，不误带当前群号
+
+        # 5. 非主人直接在群聊调用空间/私信工具仍严格拒绝
+        self.assertIn("仅限固定主人", await plugin.manage_qq_qzone(ev_member_grp, action="publish", content="越权"))
+        self.assertIn("仅限固定主人", await plugin.send_qq_private_message(ev_member_grp, target_qq=TARGET, message="越权"))
+        await plugin.group_admin.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,8 @@ import asyncio
 import base64
 from collections import deque
 from datetime import datetime
+import hashlib
+import html
 import ipaddress
 import os
 from pathlib import Path
@@ -24,6 +26,7 @@ from .group_admin import (
     _send_private_text_msg,
     bounded_int,
     extract_action_error_text,
+    extract_explicit_mentions_and_reply,
     fetch_qq_avatar_image,
     query_stranger_info,
     resolve_verified_identity,
@@ -539,52 +542,74 @@ class QQAccountOpsService:
     async def _collect_images_as_base64(
         self, event, extra_urls: str = "", *, max_count: int = 1
     ) -> list[str]:
-        """从当前消息、引用消息或显式图片 URL 中收集并校验图片，返回 base64://... 列表。"""
-        refs: list[str] = []
-        seen: set[str] = set()
+        """从当前消息、引用消息或显式图片 URL 中收集并校验图片，返回去重后的 base64://... 列表（兼容群聊与私聊）。"""
+        candidates: list[tuple[str, object]] = []
+        seen_raw: set[str] = set()
 
-        def _add_ref(val: str) -> None:
-            s = str(val or "").strip()
-            if s and s not in seen:
-                seen.add(s)
-                refs.append(s)
+        def _add_ref(val: str, comp=None) -> None:
+            s = html.unescape(str(val or "").strip())
+            if s and s not in seen_raw:
+                seen_raw.add(s)
+                candidates.append((s, comp))
 
         # 1. 显式传入的 URL
         if extra_urls:
             for token in re.split(r"[\s,，]+", str(extra_urls).strip()):
-                if token.startswith(("http://", "https://", "base64://")):
-                    _add_ref(token)
+                u = html.unescape(token.strip())
+                if u.startswith(("http://", "https://", "base64://")):
+                    _add_ref(u)
 
-        # 2. 当前消息里的图片组件
+        # 2. 单一数据源配对提取当前消息里的图片（避免 raw['message'] 与 event.get_messages() 因 URL/文件名差异重复收集同一张图）
         parts = event.get_messages() if hasattr(event, "get_messages") else []
+        img_parts = [part for part in parts if isinstance(part, Image)]
         reply_id = ""
         for part in parts:
-            if isinstance(part, Image):
+            if isinstance(part, Reply) and not reply_id:
+                reply_id = str(getattr(part, "id", "") or "").strip()
+
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw, dict) and isinstance(raw.get("message"), list):
+            img_idx = 0
+            for seg in raw["message"]:
+                if not isinstance(seg, dict):
+                    continue
+                stype = str(seg.get("type") or "").lower()
+                sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                if stype == "image":
+                    paired = img_parts[img_idx] if img_idx < len(img_parts) else None
+                    img_idx += 1
+                    u = str(sdata.get("url") or sdata.get("file") or "").strip()
+                    if not u and paired is not None:
+                        u = str(
+                            getattr(paired, "url", "")
+                            or getattr(paired, "file", "")
+                            or getattr(paired, "path", "")
+                            or ""
+                        ).strip()
+                    if u or paired is not None:
+                        _add_ref(u or f"__comp_{img_idx}", paired)
+                elif stype == "mface" and sdata.get("url"):
+                    _add_ref(str(sdata.get("url") or "").strip())
+                elif stype == "reply" and not reply_id:
+                    reply_id = str(sdata.get("id") or "").strip()
+            # 补漏：若单测或平台把额外 Image 放进 event.get_messages() 而未写入 raw['message']，继续兜底收集
+            for extra_comp in img_parts[img_idx:]:
+                for attr in ("url", "file", "path"):
+                    v = str(getattr(extra_comp, attr, "") or "").strip()
+                    if v:
+                        _add_ref(v, extra_comp)
+                        break
+        else:
+            for part in img_parts:
                 for attr in ("url", "file", "path"):
                     v = str(getattr(part, attr, "") or "").strip()
                     if v:
-                        _add_ref(v)
+                        _add_ref(v, part)
                         break
-            elif isinstance(part, Reply) and not reply_id:
-                reply_id = str(getattr(part, "id", "") or "").strip()
 
-        # 3. 原始消息载荷里的图片段兜底
-        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
-        if isinstance(raw, dict) and isinstance(raw.get("message"), list):
-            for seg in raw["message"]:
-                if isinstance(seg, dict):
-                    stype = str(seg.get("type") or "").lower()
-                    sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
-                    if stype == "image":
-                        u = str(sdata.get("url") or sdata.get("file") or "").strip()
-                        if u:
-                            _add_ref(u)
-                    elif stype == "reply" and not reply_id:
-                        reply_id = str(sdata.get("id") or "").strip()
-
-        # 4. 如果引用了某条带图消息，调用 get_msg 拉取被引用消息里的图片。
+        # 3. 如果引用了某条带图消息，调用 get_msg 拉取被引用消息里的图片（群聊与私聊均生效）。
         bot = getattr(event, "bot", None)
-        if reply_id and bot is not None and len(refs) < max_count:
+        if reply_id and bot is not None and len(candidates) < max_count:
             try:
                 msg_id_val = int(reply_id) if reply_id.lstrip("-").isdigit() else reply_id
                 quoted = await asyncio.wait_for(
@@ -594,37 +619,70 @@ class QQAccountOpsService:
                 qdata = _unwrap_api_data(quoted)
                 if isinstance(qdata, dict) and isinstance(qdata.get("message"), list):
                     for seg in qdata["message"]:
-                        if isinstance(seg, dict) and str(seg.get("type") or "").lower() == "image":
-                            sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                        if not isinstance(seg, dict):
+                            continue
+                        stype = str(seg.get("type") or "").lower()
+                        sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                        if stype == "image":
                             u = str(sdata.get("url") or sdata.get("file") or "").strip()
                             if u:
                                 _add_ref(u)
+                        elif stype == "mface" and sdata.get("url"):
+                            _add_ref(str(sdata.get("url") or "").strip())
             except asyncio.CancelledError:
                 raise
             except Exception:
                 pass
 
-        # 统一转为已校验的 base64://...，确保 NapCat 读取稳定且安全。
+        # 4. 统一转为已校验的 base64://... 并按图片字节 SHA-256 严格去重，确保 NapCat 读取稳定且绝不重复上传同一张图。
         out: list[str] = []
-        for ref in refs:
+        seen_digests: set[str] = set()
+
+        def _append_bytes(raw_bytes: bytes) -> bool:
+            img_bytes, mime = _normalize_avatar_bytes(raw_bytes)
+            if not img_bytes or not mime:
+                return False
+            digest = hashlib.sha256(img_bytes).hexdigest()
+            if digest in seen_digests:
+                return True
+            seen_digests.add(digest)
+            out.append("base64://" + base64.b64encode(img_bytes).decode("ascii"))
+            return True
+
+        for ref, comp in candidates:
             if len(out) >= max_count:
                 break
             if ref.startswith("base64://"):
-                out.append(ref)
+                try:
+                    raw_bytes = base64.b64decode(ref[len("base64://"):])
+                    if _append_bytes(raw_bytes):
+                        continue
+                except Exception:
+                    pass
+                digest = hashlib.sha256(ref.encode("utf-8", errors="ignore")).hexdigest()
+                if digest not in seen_digests:
+                    seen_digests.add(digest)
+                    out.append(ref)
                 continue
             if ref.startswith("data:image/") and ";base64," in ref:
-                out.append("base64://" + ref.split(";base64,", 1)[1])
+                b64_part = ref.split(";base64,", 1)[1]
+                try:
+                    if _append_bytes(base64.b64decode(b64_part)):
+                        continue
+                except Exception:
+                    pass
+                digest = hashlib.sha256(b64_part.encode("utf-8", errors="ignore")).hexdigest()
+                if digest not in seen_digests:
+                    seen_digests.add(digest)
+                    out.append("base64://" + b64_part)
                 continue
             lp = _extract_local_file_path(ref)
             if lp:
                 try:
-                    raw_bytes = Path(lp).read_bytes()
-                    img_bytes, mime = _normalize_avatar_bytes(raw_bytes)
-                    if img_bytes and mime:
-                        out.append("base64://" + base64.b64encode(img_bytes).decode("ascii"))
+                    if _append_bytes(Path(lp).read_bytes()):
+                        continue
                 except OSError:
-                    continue
-                continue
+                    pass
             if ref.startswith(("http://", "https://")):
                 if not _is_safe_public_http_url(ref):
                     logger.warning("[Q群趣味插件] 拒绝拉取非公网图片地址")
@@ -632,15 +690,32 @@ class QQAccountOpsService:
                 try:
                     img_bytes, mime, _ = await fetch_qq_avatar_image([ref], timeout=8.0)
                     if img_bytes and mime:
-                        out.append("base64://" + base64.b64encode(img_bytes).decode("ascii"))
+                        digest = hashlib.sha256(img_bytes).hexdigest()
+                        if digest not in seen_digests:
+                            seen_digests.add(digest)
+                            out.append("base64://" + base64.b64encode(img_bytes).decode("ascii"))
+                        continue
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
                     logger.debug("[Q群趣味插件] 拉取图片失败：%s", type(error).__name__)
+            # 兜底：利用 AstrBot Image 组件自带的路径解析能力（兼容群聊加密图片缓存路径）
+            if comp is not None:
+                converter = getattr(comp, "convert_to_file_path", None)
+                if callable(converter):
+                    try:
+                        cpath = await asyncio.wait_for(converter(), timeout=6.0)
+                        clp = _extract_local_file_path(str(cpath or ""))
+                        if clp:
+                            _append_bytes(Path(clp).read_bytes())
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
         return out
 
     async def _verify_owner_only(self, event, action_key: str) -> tuple[bool, object, str]:
-        """统一校验固定主人身份与 QQ 连接状态，所有好友/资料/空间操作均强制执行。"""
+        """统一校验固定主人身份与 QQ 连接状态，所有好友/资料/空间操作均强制执行（群聊与私聊均生效）。"""
         if event.get_platform_name() != "aiocqhttp":
             return False, None, "当前不是 QQ 平台，无法执行该 QQ 操作。"
         owner_qq = self.config.get("owner_qq", "")
@@ -648,9 +723,10 @@ class QQAccountOpsService:
         if not (identity.verified and identity.is_owner):
             event.set_extra(ADMIN_RESULT_KEY, (action_key, "permission_denied"))
             return False, None, "权限不足：该 QQ 账号与好友操作仅限固定主人使用，已拒绝执行。"
-        if not self.config.get("private_control_enabled", True):
+        # 私聊场景尊重私聊遥控总开关；群聊场景只要核实为固定主人即可随时执行。
+        if not normalize_qq(event.get_group_id()) and not self.config.get("private_control_enabled", True):
             event.set_extra(ADMIN_RESULT_KEY, (action_key, "disabled"))
-            return False, None, "主人远程控制开关当前已关闭，未执行该操作。"
+            return False, None, "主人私聊远程控制开关当前已关闭，未执行该操作。"
         bot = getattr(event, "bot", None)
         if bot is None:
             event.set_extra(ADMIN_RESULT_KEY, (action_key, "offline"))
@@ -676,6 +752,16 @@ class QQAccountOpsService:
         bot = getattr(event, "bot", None)
         owner_qq = normalize_qq(self.config.get("owner_qq", ""))
         bot_id = normalize_qq(event.get_self_id())
+        current_gid = normalize_qq(event.get_group_id())
+
+        # 群聊内若主人直接 @ 或引用了某位群友且未显式填 target_qq/target_name，自动提取目标 QQ。
+        if current_gid and not str(target_qq or "").strip() and not str(target_name or "").strip():
+            mentions, reply_sender, _ = extract_explicit_mentions_and_reply(event)
+            non_bot_mentions = [m for m in mentions if m != bot_id]
+            if len(non_bot_mentions) == 1:
+                target_qq = non_bot_mentions[0]
+            elif not non_bot_mentions and reply_sender and reply_sender != bot_id:
+                target_qq = reply_sender
 
         # 若模型尝试调用主动加好友，如实告知协议限制，防止幻觉谎称已发送。
         if act in ("add_friend", "send_friend_request", "request_friend", "add"):
@@ -945,6 +1031,15 @@ class QQAccountOpsService:
 
         if act in ("get_stranger_info", "user_info", "info"):
             st, uid, info = await self.resolve_friend_qq(bot, target_qq, target_name)
+            if st == "not_found" and current_gid and self.group_admin is not None:
+                # 群聊里允许主人按群昵称直接查非好友群成员的 QQ 公开资料
+                gres = await self.group_admin.resolve_target_member(
+                    event, requested_qq=target_qq, requested_name=target_name, strict_fuzzy=False
+                )
+                if gres.status == "resolved" and gres.qq:
+                    st, uid, info = "resolved", gres.qq, gres.display_name or gres.qq
+                elif gres.status == "ambiguous":
+                    st, uid, info = "ambiguous", "", f"群内找到多位名称相近的成员（{'、'.join(gres.candidates)}），请提供具体 QQ 号"
             if st != "resolved" or not uid:
                 event.set_extra(ADMIN_RESULT_KEY, ("stranger_info", st))
                 return info
@@ -1124,7 +1219,7 @@ class QQAccountOpsService:
         if act in ("publish", "post", "send", "create"):
             lock_key = ADMIN_ATTEMPT_PREFIX + "qzone_publish"
             if event.get_extra(lock_key, False):
-                return "本轮已经发过一次 QQ 空间说说了，请直接告诉主人结果，不要重复发表。"
+                return "本轮已经发表过一次 QQ 空间动态（说说）了，请直接告诉主人结果，不要重复发表。"
             event.set_extra(lock_key, True)
 
             clean_content = str(content or "").strip()[:2000]
@@ -1132,7 +1227,7 @@ class QQAccountOpsService:
                 event, extra_urls=image_urls, max_count=9
             )
             if not clean_content and not imgs:
-                return "发表说说需要至少提供正文内容或附带图片，当前两者均为空，尚未发表。"
+                return "发表 QQ 空间动态（说说）需要至少提供正文内容或附带图片，当前两者均为空，尚未发表；请自然问主人想发什么内容或配什么图。"
 
             vis_key = str(visibility or "public").strip().lower()
             ugc_right, vis_label = QZONE_VISIBILITY_MAP.get(vis_key, (1, "所有人可见"))
@@ -1163,10 +1258,10 @@ class QQAccountOpsService:
                 raise
             except Exception as error:
                 event.set_extra(ADMIN_RESULT_KEY, ("qzone_publish", "failed"))
-                return f"发表 QQ 空间说说失败（原因：{_api_error_text(error) or '空间接口异常或风控限制'}），严禁假称已发，请如实告知主人。"
+                return f"发表 QQ 空间动态（说说）失败（原因：{_api_error_text(error) or '空间接口异常或风控限制'}），严禁假称已发，请如实告知主人。"
 
             now_str = datetime.now().strftime("%m-%d %H:%M:%S")
-            preview = _sanitize_inline_text(clean_content or "（纯图说说）", 80)
+            preview = _sanitize_inline_text(clean_content or "（纯图动态）", 80)
             if post_tid:
                 self._published_qzone_posts.append(
                     {
@@ -1178,22 +1273,22 @@ class QQAccountOpsService:
                 )
             event.set_extra(ADMIN_RESULT_KEY, ("qzone_publish", "success"))
             logger.info(
-                "[Q群趣味插件] 已发表 QQ 空间说说：tid=%s imgs=%s right=%s operator=%s",
+                "[Q群趣味插件] 已发表 QQ 空间动态：tid=%s imgs=%s right=%s operator=%s",
                 post_tid or "-",
                 len(imgs),
                 ugc_right,
                 identity.sender_qq,
             )
             img_note = f"（附带 {len(imgs)} 张图）" if imgs else ""
-            tid_note = f"，说说 ID：{post_tid}" if post_tid else ""
-            return f"已成功发表 QQ 空间说说{img_note}（权限：{vis_label}{tid_note}），内容：「{preview}」。"
+            tid_note = f"，动态 ID：{post_tid}" if post_tid else ""
+            return f"已成功发表 QQ 空间动态（说说）{img_note}（权限：{vis_label}{tid_note}），内容：「{preview}」。"
 
         if act in ("delete", "del", "remove"):
             clean_tid = str(tid or "").strip()
             matched_post = None
             if not clean_tid or clean_tid.lower() in ("latest", "last", "最近", "刚才", "上一条"):
                 if not self._published_qzone_posts:
-                    return "没有记录到本插件近期发出的说说 ID；请直接提供要删除的说说 tid。"
+                    return "没有记录到本插件近期发出的动态 ID；请直接提供要删除的动态 tid。"
                 matched_post = self._published_qzone_posts[-1]
                 clean_tid = matched_post["tid"]
             try:
@@ -1207,7 +1302,7 @@ class QQAccountOpsService:
                 raise
             except Exception as error:
                 event.set_extra(ADMIN_RESULT_KEY, ("qzone_delete", "failed"))
-                return f"删除 QQ 空间说说（tid={clean_tid}）失败（原因：{_api_error_text(error) or 'tid 无效或已删除'}），请如实告知主人。"
+                return f"删除 QQ 空间动态（tid={clean_tid}）失败（原因：{_api_error_text(error) or 'tid 无效或已删除'}），请如实告知主人。"
             # 从近期列表移除已删除记录
             self._published_qzone_posts = deque(
                 [p for p in self._published_qzone_posts if p.get("tid") != clean_tid],
@@ -1215,17 +1310,17 @@ class QQAccountOpsService:
             )
             event.set_extra(ADMIN_RESULT_KEY, ("qzone_delete", "success"))
             logger.info(
-                "[Q群趣味插件] 已删除 QQ 空间说说：tid=%s operator=%s",
+                "[Q群趣味插件] 已删除 QQ 空间动态：tid=%s operator=%s",
                 clean_tid,
                 identity.sender_qq,
             )
             preview_note = f"（「{matched_post['content']}」）" if matched_post else ""
-            return f"已成功删除 QQ 空间说说{preview_note}（tid：{clean_tid}）。"
+            return f"已成功删除 QQ 空间动态（说说）{preview_note}（tid：{clean_tid}）。"
 
         if act in ("list_recent", "list", "recent"):
             if not self._published_qzone_posts:
-                return "近期还没有通过本插件发表过的 QQ 空间说说记录。"
-            lines = ["近期通过本插件发表的 QQ 空间说说（从新到旧）："]
+                return "近期还没有通过本插件发表过的 QQ 空间动态（说说）记录。"
+            lines = ["近期通过本插件发表的 QQ 空间动态（从新到旧）："]
             for idx, p in enumerate(reversed(self._published_qzone_posts), 1):
                 img_n = f" [{p['image_count']}图]" if p.get("image_count") else ""
                 lines.append(
@@ -1235,5 +1330,5 @@ class QQAccountOpsService:
 
         return (
             f"不支持的 QQ 空间操作 action='{act}'；可用操作："
-            "publish（发说说）、delete（删说说）、list_recent（查近期通过插件发出的说说）。"
+            "publish（发动态/发说说）、delete（删动态/删说说）、list_recent（查近期通过插件发出的动态）。"
         )

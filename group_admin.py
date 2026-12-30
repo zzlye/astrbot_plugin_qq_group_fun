@@ -2725,7 +2725,11 @@ class GroupAdminService:
         owner_qq = normalize_qq(self.config.get("owner_qq", ""))
         identity = await resolve_verified_identity(event, owner_qq)
         ok, gid, group_label, _, _, err_summary, _ = await self._resolve_operation_group(
-            event, identity, group_id, group_whitelist_mode=""
+            event,
+            identity,
+            group_id,
+            group_whitelist_mode="",
+            allow_cross_group_in_group=True,
         )
         if not ok:
             return err_summary
@@ -3080,7 +3084,11 @@ class GroupAdminService:
         owner_qq = normalize_qq(self.config.get("owner_qq", ""))
         identity = await resolve_verified_identity(event, owner_qq)
         ok, gid, group_label, _, _, err_summary, _ = await self._resolve_operation_group(
-            event, identity, group_id, group_whitelist_mode=""
+            event,
+            identity,
+            group_id,
+            group_whitelist_mode="",
+            allow_cross_group_in_group=True,
         )
         if not ok:
             return err_summary
@@ -3684,7 +3692,11 @@ class GroupAdminService:
 
         identity = await resolve_verified_identity(event, owner_qq)
         ok, gid, group_label, is_remote, err_st, err_sum, err_fb = await self._resolve_operation_group(
-            event, identity, group_id, group_whitelist_mode="fun"
+            event,
+            identity,
+            group_id,
+            group_whitelist_mode="fun",
+            allow_cross_group_in_group=True,
         )
         if not ok:
             return await self._finish_admin(
@@ -4811,7 +4823,8 @@ class GroupAdminService:
                 "permission_denied",
                 "权限不足：主动给他人发 QQ 私信仅限固定主人使用，已拒绝执行。",
             )
-        if not self.config.get("private_control_enabled", True):
+        current_gid = normalize_qq(event.get_group_id())
+        if not current_gid and not self.config.get("private_control_enabled", True):
             return _ret("disabled", "主人私聊远程遥控功能当前已关闭，无法主动发私信。")
 
         bot = getattr(event, "bot", None)
@@ -4826,15 +4839,16 @@ class GroupAdminService:
         raw_tname = str(target_name or "").strip()
         bot_id = normalize_qq(event.get_self_id())
 
+        explicit_group_arg = bool(str(group_id or "").strip())
         resolved_gid = ""
-        if str(group_id or "").strip():
+        if explicit_group_arg:
             ok_g, resolved_gid, _, _, err_st, err_sum, _ = await self._resolve_operation_group(
                 event, identity, group_id, group_whitelist_mode="", allow_cross_group_in_group=True
             )
             if not ok_g:
                 return _ret(err_st, err_sum)
-        elif normalize_qq(event.get_group_id()):
-            resolved_gid = normalize_qq(event.get_group_id())
+        elif current_gid:
+            resolved_gid = current_gid
 
         uid = normalize_qq(raw_tqq)
         disp = self._known_names.get(uid, "") if uid else ""
@@ -4860,13 +4874,52 @@ class GroupAdminService:
                     "ambiguous_target",
                     f"找到多位名字相近的成员（{cands}），怕发错人尚未发送；请主人确认具体是哪一位或直接给 QQ 号。",
                 )
-            if res.status != "resolved" or not res.qq:
+            if res.status == "resolved" and res.qq:
+                uid = res.qq
+                disp = res.display_name or uid
+            elif not explicit_group_arg:
+                # 若在当前群未找到，再自动到好友列表与已知联系人中按昵称/备注唯一匹配（支持在 A 群给好友或其他群联系人发私信）。
+                q_low = (raw_tname or raw_tqq).lower()
+                matched_contacts: dict[str, str] = {}
+                for k_qq, k_name in self._known_names.items():
+                    if k_qq not in (owner_qq, bot_id) and q_low in (k_name or "").lower():
+                        matched_contacts[k_qq] = k_name
+                if not matched_contacts:
+                    try:
+                        fl_raw = await asyncio.wait_for(
+                            bot.call_action(action="get_friend_list"), timeout=4.0
+                        )
+                        fl_data = fl_raw.get("data", fl_raw) if isinstance(fl_raw, dict) else fl_raw
+                        if isinstance(fl_data, list):
+                            for item in fl_data:
+                                if not isinstance(item, dict):
+                                    continue
+                                fqq = normalize_qq(item.get("user_id") or item.get("uin"))
+                                fnick = str(item.get("nickname") or item.get("nick") or "")
+                                frem = str(item.get("remark") or "")
+                                if fqq and fqq not in (owner_qq, bot_id) and (
+                                    q_low in fnick.lower() or q_low in frem.lower()
+                                ):
+                                    matched_contacts[fqq] = frem or fnick or fqq
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                if len(matched_contacts) == 1:
+                    uid, disp = next(iter(matched_contacts.items()))
+                    # 该联系人不在当前群，清空当前群号以便后续走好友直发或自动寻找真实共同群。
+                    resolved_gid = ""
+                elif len(matched_contacts) > 1:
+                    cands = "、".join(f"{v}({k})" for k, v in list(matched_contacts.items())[:6])
+                    return _ret(
+                        "ambiguous_target",
+                        f"找到多位名字相近的联系人（{cands}），怕发错人尚未发送；请主人确认具体 QQ 号或说明所在群名。",
+                    )
+            if not uid:
                 return _ret(
                     "invalid_target",
                     f"未能定位要私信的成员（{res.reason or '请提供对方 QQ 号或顺便说明所在群名'}），尚未发送。",
                 )
-            uid = res.qq
-            disp = res.display_name or uid
 
         if uid == bot_id:
             return _ret("protected_target", "不能给自己发私信哦。")
@@ -5345,12 +5398,16 @@ class GroupAdminService:
         is_owner = identity.is_owner
         bot = getattr(event, "bot", None)
 
-        # 私聊场景若指定了 group_id（群名或群号），按主人私聊远程遥控规则解析目标群。
+        # 私聊或群聊中若固定主人指定了 group_id（群名或群号），支持跨群查看目标群头像或该群成员头像。
         gid = current_gid
         remote_group_label = ""
-        if not current_gid and str(group_id or "").strip():
+        if str(group_id or "").strip() and (not current_gid or is_owner):
             ok_g, resolved_gid, remote_group_label, _, _, err_sum, _ = await self._resolve_operation_group(
-                event, identity, group_id, group_whitelist_mode=""
+                event,
+                identity,
+                group_id,
+                group_whitelist_mode="",
+                allow_cross_group_in_group=True,
             )
             if not ok_g:
                 return err_sum
@@ -6633,9 +6690,20 @@ class GroupAdminService:
         owner_qq = normalize_qq(self.config.get("owner_qq", ""))
         identity = await resolve_verified_identity(event, owner_qq)
         current_gid = normalize_qq(event.get_group_id())
+        raw_group_arg = str(group_id or "").strip()
+        asks_private_recall = raw_group_arg.lower() in {"私聊", "私信", "private", "dm", "私聊撤回"}
 
-        # 固定主人在私聊且未指定群号时，优先联动查询私聊/临时会话撤回留存！
-        if not current_gid and identity.verified and identity.is_owner and not str(group_id or "").strip():
+        # 固定主人查私聊/临时会话撤回留存（私聊留空群号、群聊显式指明“私聊”，或当前群未开群撤回留存且按人查私聊撤回时自动联动）。
+        if identity.verified and identity.is_owner and (
+            (not current_gid and not raw_group_arg)
+            or asks_private_recall
+            or (
+                current_gid
+                and not raw_group_arg
+                and not recall_archive_group_allowed(current_gid, self.config)
+                and (str(target_name or "").strip() or str(target_qq or "").strip())
+            )
+        ):
             priv_res = await self._query_private_recalled_messages(
                 event,
                 identity,
@@ -6646,9 +6714,11 @@ class GroupAdminService:
             )
             if priv_res is not None:
                 return priv_res
+            if asks_private_recall:
+                return "近期没有记录到匹配的私聊/临时会话撤回消息。"
 
         if not self.config.get("recall_archive_enabled", False):
-            if not current_gid and identity.verified and identity.is_owner:
+            if identity.verified and identity.is_owner:
                 return "近期没有记录到私聊撤回消息，且群撤回图文留存功能当前未开启。"
             return "群撤回图文留存功能当前未开启。"
 
@@ -6660,11 +6730,21 @@ class GroupAdminService:
         ok, target_gid, group_label, is_remote, _, err_summary, _ = await self._resolve_operation_group(
             event,
             identity,
-            group_id,
+            "" if asks_private_recall else raw_group_arg,
             group_whitelist_mode="recall",
             allow_cross_group_in_group=True,
         )
         if not ok:
+            if (
+                current_gid
+                and not raw_group_arg
+                and identity.is_owner
+                and not recall_archive_group_allowed(current_gid, self.config)
+            ):
+                wl_ids = sorted(normalize_qq_list(self.config.get("recall_archive_group_whitelist", [])))
+                if wl_ids:
+                    wl_labels = "、".join(self.format_group_label(g) for g in wl_ids[:6])
+                    return f"{err_summary} 如需跨群查看已开启撤回留存的群（{wl_labels}），或查私聊撤回，直接说出群名/群号或“私聊撤回”即可。"
             return err_summary
 
         # 支持按 @ / 引用 / 群昵称 / QQ 号筛选某位群友的撤回记录（私聊跨群时同样自动拉取该群成员列表匹配）。

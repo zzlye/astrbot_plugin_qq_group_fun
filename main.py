@@ -944,9 +944,13 @@ class QQGroupFunPlugin(Star):
             target_display = self._get_group_admin()._known_names.get(target) or target
         else:
             lookup_gid = current_gid
-            if is_private_owner:
+            if is_private_owner or (current_gid and identity.is_owner and str(group_id or "").strip()):
                 ok_g, resolved_gid, _, _, err_st, err_sum, err_fb = await self._get_group_admin()._resolve_operation_group(
-                    event, identity, group_id, group_whitelist_mode=""
+                    event,
+                    identity,
+                    group_id,
+                    group_whitelist_mode="",
+                    allow_cross_group_in_group=True,
                 )
                 if not ok_g:
                     return _record(err_st, err_sum, err_fb)
@@ -1261,7 +1265,7 @@ class QQGroupFunPlugin(Star):
             query(string): 要找的人或筛查类型：支持“主人”“群主”“管理员”、成员昵称/群名片（支持模糊容错）、QQ 号，或传“广告昵称”本地筛查全群疑似带广告/推广特征的普通成员；留空返回群成员概览。
             full_list(boolean): 仅当固定主人明确要求查看“整个群成员列表/全部成员名单”时传 true，默认 false；平时找人或筛查广告绝不要设为 true。
             page(int): 查看完整群成员列表时的页码（每页最多500人，默认1）。
-            group_id(string): 可选；固定主人在私聊查询时填入目标 QQ 群号或群名关键词（如“技术群”“游戏群”），群聊内留空即可。
+            group_id(string): 可选；固定主人在私聊或任意群聊跨群查询时填入目标 QQ 群号或群名关键词（如“技术群”“游戏群”），查当前群留空即可。
         """
         return await self._get_group_admin().execute_query_member(
             event, query=query, full_list=full_list, page=page, group_id=group_id
@@ -1278,7 +1282,7 @@ class QQGroupFunPlugin(Star):
 
         Args:
             limit(int): 要查看的最新群公告条数（1到10），默认3。
-            group_id(string): 可选；固定主人在私聊查看时填入目标 QQ 群号或群名关键词，群聊内留空即可。
+            group_id(string): 可选；固定主人在私聊或任意群聊跨群查看时填入目标 QQ 群号或群名关键词，查当前群留空即可。
         """
         return await self._get_group_admin().execute_get_group_notice(
             event, limit=limit, group_id=group_id
@@ -1466,7 +1470,7 @@ class QQGroupFunPlugin(Star):
         query: str = "",
         both_delete: bool = False,
     ) -> str:
-        """管理机器人 QQ 好友与好友申请（仅固定主人可用）：查看/同意/拒绝好友申请、查好友列表、改好友备注、删好友、私聊戳好友、查 QQ 公开资料。
+        """管理机器人 QQ 好友与好友申请（仅固定主人可指令触发，群聊与私聊均可直接执行）：查看/同意/拒绝好友申请、查好友列表、改好友备注、删好友、私聊戳好友、查 QQ 公开资料。
 
         Args:
             action(string): 操作类型，支持 list_requests（查待处理普通与可疑好友申请）、approve_request（同意好友申请，可附带 remark 备注）、reject_request（拒绝普通好友申请）、list_friends（查好友列表，可用 query 筛选）、set_remark（修改好友备注）、delete_friend（删除好友）、poke_friend（私聊戳一戳好友）、get_stranger_info（查 QQ 公开资料）。注意：协议端不支持机器人主动加陌生人好友。
@@ -1495,7 +1499,7 @@ class QQGroupFunPlugin(Star):
         battery: int = 100,
         image_url: str = "",
     ) -> str:
-        """修改机器人自己的 QQ 账号资料（仅固定主人可用）：改 QQ 昵称、改个性签名、切换在线状态、换头像。
+        """修改机器人自己的 QQ 账号资料（仅固定主人可指令触发，群聊与私聊均可直接执行）：改 QQ 昵称、改个性签名、切换在线状态、换头像。
 
         Args:
             action(string): 操作类型，支持 set_nickname（改昵称）、set_signature（改个签）、set_online_status（切在线状态，如 在线/Q我吧/离开/忙碌/请勿打扰/隐身/听歌中/摸鱼中/学习中/睡觉中/熬夜中/追剧中/emo中/我的电量 等）、set_avatar（换头像，自动读取主人刚发或引用的图片）。
@@ -1522,14 +1526,14 @@ class QQGroupFunPlugin(Star):
         tid: str = "",
         image_urls: str = "",
     ) -> str:
-        """管理机器人 QQ 空间说说（仅固定主人可用）：发说说（支持文字与主人附带的最多9张图片及可见权限）、删说说、查近期通过插件发出的说说。
+        """发表、删除或查看机器人自己的 QQ 空间动态（说说）（仅固定主人可指令触发，任意 QQ 群聊与私聊均可直接执行）：发动态/发说说（支持文字与主人附带或引用的最多9张图片及可见权限）、删动态/删说说、查近期已发动态。
 
         Args:
-            action(string): 操作类型，支持 publish（发说说）、delete（删说说，不填 tid 默认删刚发出的最新一条）、list_recent（查近期发出的说说列表）。
-            content(string): publish 时的说说正文内容。
+            action(string): 操作类型，支持 publish（发动态/发说说/发空间）、delete（删动态/删说说，不填 tid 默认删刚发出的最新一条）、list_recent（查近期发出的动态列表）。
+            content(string): publish 时的动态/说说正文内容。
             visibility(string): 可选；可见权限：public（所有人可见，默认）、friends（仅好友可见）、private（仅自己可见）、only_selected（部分好友可见）、hide_selected（部分好友不可见）。
             target_uins(string): 可选；visibility 为 only_selected 或 hide_selected 时以逗号分隔的 QQ 号列表。
-            tid(string): 可选；delete 时指定要删除的说说 tid，填 latest 或留空默认删刚发的那一条。
+            tid(string): 可选；delete 时指定要删除的动态 tid，填 latest 或留空默认删刚发的那一条。
             image_urls(string): 可选；附加的公网图片链接（逗号分隔），主人直接发图或引用图片时会自动附带无需填写。
         """
         return await self._get_account_ops().execute_manage_qzone(
@@ -1561,7 +1565,7 @@ class QQGroupFunPlugin(Star):
             target_name(string): 可选；目标群友的群昵称、QQ 昵称或身份（如“群主”“主人”），可结合聊天上下文免 @ 填入。
             send_to_chat(boolean): 仅当用户明确要求“把头像发出来/我要看原图”时设为 true，默认 false（不主动发图刷屏）。
             use_as_draw_reference(boolean): 仅当用户要求基于这个头像改图、P图、加元素、换风格或二创时设为 true，方便后续画图工具直接以此头像作为底图；单纯看头像或问问题时保持 false。
-            group_id(string): 可选；固定主人在私聊查看某个群的群头像或该群成员头像时填入群号或群名关键词，群聊内留空即可。
+            group_id(string): 可选；固定主人在私聊或任意群聊跨群查看某群头像或该群成员头像时填入群号或群名关键词，查当前群留空即可。
         """
         return await self._get_group_admin().execute_get_avatar(
             event,
@@ -1590,7 +1594,7 @@ class QQGroupFunPlugin(Star):
             target_qq(string): 可选；要查哪位群友的 QQ 号，留空则自动按 @/引用/昵称或查目标群最新撤回。
             limit(int): 查询最新撤回条数（1到10），默认5。
             send_images(string): 默认 "none"（返回撤回文字与图片供你直接查看并用文字转述）；群内明确要求“私聊发我”时传 "private"（程序会通过 QQ 私聊发送撤回文字记录与原图）；私聊里明确要求发撤回原图也传 "private"；明确要求发回群里才传 "group"。
-            group_id(string): 可选；固定主人在私聊查询（或群内跨群查询）时可填 QQ 群号或群名关键词（如“技术群”“游戏群”），当前群聊查询留空即可。
+            group_id(string): 可选；固定主人在私聊或任意群聊跨群查询撤回时可填 QQ 群号、群名关键词或“私聊”（查私聊撤回），查当前群留空即可。
         """
         return await self._get_group_admin().execute_query_recalled_messages(
             event,
@@ -1828,7 +1832,8 @@ class QQGroupFunPlugin(Star):
             and is_qq
             and (_group_allowed(event, self.config) if gid else is_private_owner_remote)
         )
-        # 跨群发消息/代艾特传话严格仅对固定主人开放（私聊遥控或群内主人远程传话），绝不暴露给非主人。
+        # 跨群发消息/看上下文、主动私信、好友管理、账号资料与 QQ 空间动态严格仅对固定主人开放，
+        # 群聊中不受白名单和私聊开关限制，私聊中遵循私聊遥控门禁，绝不暴露给非主人。
         is_owner_verified = bool(
             owner_qq
             and (
@@ -1841,34 +1846,40 @@ class QQGroupFunPlugin(Star):
                 )
             )
         )
-        send_group_msg_available = bool(
+        owner_account_available = bool(
             is_qq
             and is_owner_verified
-            and (is_private_owner_remote if is_private else bool(self.config.get("private_control_enabled", True)))
+            and (is_private_owner_remote if is_private else True)
+        )
+        send_group_msg_available = owner_account_available
+        had_account_ops_tools = any(
+            tools.get_tool(name)
+            for name in (MANAGE_FRIENDS_TOOL, MANAGE_BOT_PROFILE_TOOL, MANAGE_QZONE_TOOL)
         )
         avatar_available = (
             bool(self.config.get("avatar_view_enabled", True))
             and is_qq
             and (not gid or _group_allowed(event, self.config))
         )
+        has_any_recall_source = bool(
+            bool(self.config.get("private_message_forward_to_owner", True))
+            or (
+                bool(self.config.get("recall_archive_enabled", False))
+                and bool(normalize_qq_list(self.config.get("recall_archive_group_whitelist", [])))
+            )
+        )
         recall_query_available = (
             is_qq
             and (
                 (
-                    bool(self.config.get("recall_archive_enabled", False))
-                    and recall_archive_group_allowed(gid, self.config)
+                    (
+                        bool(self.config.get("recall_archive_enabled", False))
+                        and recall_archive_group_allowed(gid, self.config)
+                    )
+                    or (is_owner_verified and has_any_recall_source)
                 )
                 if gid
-                else (
-                    is_private_owner_remote
-                    and (
-                        bool(self.config.get("private_message_forward_to_owner", True))
-                        or (
-                            bool(self.config.get("recall_archive_enabled", False))
-                            and bool(normalize_qq_list(self.config.get("recall_archive_group_whitelist", [])))
-                        )
-                    )
-                )
+                else (is_private_owner_remote and has_any_recall_source)
             )
         )
         music_available = (
@@ -2062,22 +2073,47 @@ class QQGroupFunPlugin(Star):
         if send_group_msg_available and (
             request.func_tool.get_tool(SEND_GROUP_MSG_TOOL)
             or request.func_tool.get_tool(READ_GROUP_MSGS_TOOL)
+            or request.func_tool.get_tool(SEND_PRIVATE_MSG_TOOL)
+            or request.func_tool.get_tool(READ_PRIVATE_MSGS_TOOL)
         ):
             sgm_marker = "_qqfun_send_group_msg_hint_added"
             if not getattr(request, sgm_marker, False):
                 request.system_prompt = (request.system_prompt or "") + (
-                    "\nQQ 跨群看上下文与发消息规则："
+                    "\nQQ 跨群看上下文与发消息规则（群聊与私聊均生效）："
                     "1. 你拥有跨群直接查看目标 QQ 群完整聊天记录与最新图片画面的能力！当固定主人问“某群最近在聊啥 / 某某刚才回了什么 / 他发了什么图 / 你能看到他的什么 / 去群里回复一下他 / 继续接话”时，"
                     "必须调用只读工具 read_qq_group_messages（count 传 0 即可自动完整读取 AstrBot 配置的上下文条数并自动附带最新图片），严禁对主人说“看不到他的聊天内容”，也严禁拿 summarize_qq_group_chat（群聊日报）来代替查看聊天上下文！"
                     "2. 看清群内最新上下文和图片画面后，如需在群里发消息、接话、传话或艾特回复某人，立即调用 send_qq_group_message"
                     "（填入 group_id、结合最新上下文写出的针对性 message，以及可选 reply_message_id 引用原消息与 at_target_qq/at_target_name 真实艾特对方，不要只用戳一戳代替说话）。"
                     "3. 当固定主人让你给某个 QQ 号或群友发私信（如“给 123456 私信问他……”）时，直接调用 send_qq_private_message"
-                    "（不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗/看看和某某的私聊记录/他私信撤回了什么”时调用 read_qq_private_messages 查看（会自动合并展示对方已撤回的私信原内容与图片，也可调用 query_qq_recalled_messages 且留空 group_id 专查私聊撤回）。"
-                    "4. 你还拥有仅限固定主人使用的 QQ 好友、账号资料与空间工具："
-                    "manage_qq_friends（查/同意/拒绝好友申请、查好友列表、改备注、删好友、私聊戳好友、查资料；若主人让机器人主动加陌生人好友，须如实告知 QQ 协议端不支持主动加好友，也不能替对方填写申请理由，只能等对方主动加机器人后再同意或拒绝并可设备注）、"
-                    "manage_qq_bot_profile（改机器人 QQ 昵称/个签/在线状态/头像）与 manage_qq_qzone（发/删 QQ 空间说说）。主人明确指令时直接执行并如实反馈结果。"
+                    "（不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗/看看和某某的私聊记录/他私信撤回了什么”时调用 read_qq_private_messages 查看（会自动合并展示对方已撤回的私信原内容与图片，也可调用 query_qq_recalled_messages 且留空或传 group_id='私聊' 专查私聊撤回）。"
                 )
                 setattr(request, sgm_marker, True)
+
+        if owner_account_available and any(
+            request.func_tool.get_tool(name)
+            for name in (MANAGE_FRIENDS_TOOL, MANAGE_BOT_PROFILE_TOOL, MANAGE_QZONE_TOOL)
+        ):
+            acc_marker = "_qqfun_account_ops_hint_added"
+            if not getattr(request, acc_marker, False):
+                request.system_prompt = (request.system_prompt or "") + (
+                    "\nQQ 账号资料、好友与空间动态规则（任意 QQ 群聊与私聊均直接生效）："
+                    "你本人确实直接具备以下真实能力，只要当前对话的固定主人要求，无论在哪个 QQ 群还是私聊里你都可以直接调工具自己完成，严禁说“自己发不了动态 / 得别人代发 / 没在这个群开”："
+                    "1. 发动态 / 发说说 / 发 QQ 空间 / 删动态 / 查已发动态 -> 直接调用 manage_qq_qzone（发动态传 action='publish'，支持正文与主人附带或引用的最多9张图及可见权限；删动态传 action='delete'）。"
+                    "如果主人只是说“你也可以发动态”或夸你会发动态、但还没给出具体内容，要大方承认自己本来就会发动态，并自然问主人想发什么内容或配什么图，绝对不要说自己发不了！"
+                    "2. 改自己的 QQ 昵称 / 个性签名 / 在线状态（如听歌中、摸鱼中、睡觉中、我的电量等）/ 换头像 -> 直接调用 manage_qq_bot_profile。"
+                    "3. 查/同意/拒绝好友申请、查好友列表、改备注、删好友、私聊戳好友、查 QQ 资料 -> 直接调用 manage_qq_friends"
+                    "（唯独主动加陌生人好友因 QQ 协议端不支持，须如实告知只能等对方先加机器人再由你同意，不能替对方填验证理由）。"
+                )
+                setattr(request, acc_marker, True)
+        elif is_qq and gid and owner_qq and had_account_ops_tools and not owner_account_available:
+            # 非主人在群里聊到发动态/改状态等能力时，保持工具严格隐藏，但让机器人如实知道自己有此能力（仅听主人指挥），避免误说“发不了”。
+            cap_marker = "_qqfun_account_cap_note_added"
+            if not getattr(request, cap_marker, False):
+                request.system_prompt = (request.system_prompt or "") + (
+                    "\nQQ 账号能力说明：你本身具备直接发表/删除 QQ 空间动态（说说）、修改自己昵称/个签/在线状态/头像、收发私信与管理好友的能力，但这些操作严格只听固定主人指挥执行；"
+                    "群友聊到时可大方承认你会做，非主人要求执行时礼貌婉拒即可，不要误说自己发不了动态或没有这个能力。"
+                )
+                setattr(request, cap_marker, True)
 
         # 固定主人私聊远程遥控模式：注入精简遥控规则 + 机器人已加群目录（放入 extra_user_content_parts 保护提示词缓存）。
         if is_private_owner_remote:
