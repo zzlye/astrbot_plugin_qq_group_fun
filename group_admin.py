@@ -75,6 +75,7 @@ SEND_NOTICE_TOOL = "send_qq_group_notice"
 QUERY_MEMBER_TOOL = "query_qq_member"
 POKE_TOOL = "poke_qq_member"
 AVATAR_TOOL = "get_qq_avatar"
+SEND_GROUP_MSG_TOOL = "send_qq_group_message"
 ADMIN_TOOLS = (
     BAN_TOOL,
     WHOLE_BAN_TOOL,
@@ -3578,13 +3579,204 @@ class GroupAdminService:
             )
 
         if target == identity.sender_qq:
-            summary = "已成功在群里戳了一下当前发言者本人，请顺手俏皮回应一句。"
-            fallback = "好啦好啦，已经轻轻戳你一下咯～"
+            summary = f"已成功在{group_label if is_remote else '群里'}戳了一下当前发言者本人，请顺手俏皮回应一句。"
+            fallback = f"好啦好啦，已经在{group_label}轻轻戳你一下咯～" if is_remote else "好啦好啦，已经轻轻戳你一下咯～"
         else:
-            summary = f"已成功在群里替发言者戳了一下群友「{target_display}」，请顺手自然调侃或回应一句。"
-            fallback = f"已经帮你在群里戳了一下 {target_display} 啦～"
+            summary = f"已成功在{group_label if is_remote else '群里'}替发言者戳了一下群友「{target_display}」，请顺手自然调侃或回应一句。"
+            fallback = f"已经帮你在{group_label}戳了一下 {target_display} 啦～" if is_remote else f"已经帮你在群里戳了一下 {target_display} 啦～"
         return await self._finish_admin(
             event, action_key, "success", summary, fallback, identity=identity
+        )
+
+    async def execute_send_group_message(
+        self,
+        event,
+        group_id: str = "",
+        message: str = "",
+        at_target_qq: str = "",
+        at_target_name: str = "",
+        also_poke: bool = False,
+    ) -> None:
+        """向指定 QQ 群发送消息并可选真正 @ 指定成员（严格仅限固定主人使用，严禁 @全体）。"""
+        action_key = "send_group_msg"
+        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
+            logger.warning("[Q群趣味插件] 拦截同轮重复调用跨群发消息工具并结束循环")
+            if not event.get_extra(DELIVERED_REPLY_KEY):
+                fallback = (
+                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
+                    or "刚才已经帮你在群里发过这条消息啦～"
+                )
+                await deliver_action_reply(
+                    event,
+                    fallback,
+                    qq_face_enabled=bool(self.config.get("qq_face_enabled", True)),
+                    qq_face_max=bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2),
+                )
+            return None
+
+        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
+        owner_qq = self.config.get("owner_qq", "")
+        if event.get_platform_name() != "aiocqhttp":
+            return await self._finish_admin(
+                event, action_key, "group_denied",
+                "当前不是 QQ 平台，无法向 QQ 群发送消息。",
+                "目前只在 QQ 上支持跨群发消息哦。",
+            )
+
+        identity = await resolve_verified_identity(event, owner_qq)
+        if not (identity.verified and identity.is_owner):
+            return await self._finish_admin(
+                event, action_key, "permission_denied",
+                "跨群发消息与代为艾特传话仅限固定主人使用，当前发言者不是固定主人，已拒绝执行。",
+                "帮着去指定群发消息和艾特人只听固定主人的安排哦。",
+                identity=identity,
+            )
+
+        ok, gid, group_label, is_remote, err_st, err_sum, err_fb = await self._resolve_operation_group(
+            event,
+            identity,
+            group_id,
+            group_whitelist_mode="",
+            allow_cross_group_in_group=True,
+        )
+        if not ok:
+            return await self._finish_admin(
+                event, action_key, err_st, err_sum, err_fb, identity=identity
+            )
+
+        bot = getattr(event, "bot", None)
+        if bot is None:
+            return await self._finish_admin(
+                event, action_key, "offline",
+                "QQ 连接暂时不在，未能发送群消息。",
+                "QQ 暂时没连上，消息没发出去呢。",
+                identity=identity,
+            )
+
+        raw_msg = str(message or "").strip()[:1000]
+        raw_at_qq = str(at_target_qq or "").strip()
+        raw_at_name = str(at_target_name or "").strip()
+        if not raw_msg and not raw_at_qq and not raw_at_name:
+            return await self._finish_admin(
+                event, action_key, "empty_content",
+                "没有提供要发送到群里的消息内容或艾特对象，因此没有发送；请自然询问主人想在群里说什么。",
+                f"想让我在{group_label}里发点什么呀？告诉我内容我就去说～",
+                identity=identity,
+            )
+
+        # 安全护栏：严禁借此工具触发 @全体成员。
+        if raw_at_qq.lower() in {"all", "全体", "全体成员"} or raw_at_name.lower() in {"all", "全体", "全体成员"}:
+            return await self._finish_admin(
+                event, action_key, "protected_target",
+                "为防误炸群聊，跨群传话不支持艾特全体成员，请指定具体群友或直接发普通消息。",
+                "跨群传话不能艾特全体成员哦，想艾特哪位群友直接告诉我名字就行～",
+                identity=identity,
+            )
+
+        at_qq = ""
+        at_disp = ""
+        if raw_at_qq or raw_at_name:
+            if raw_at_qq.lower() in {"self", "me", "我", "本人", "主人"} and not raw_at_name:
+                at_qq = identity.sender_qq
+                at_disp = self._known_names.get(at_qq) or "主人"
+            else:
+                resolved = await self.resolve_target_member(
+                    event,
+                    requested_qq=raw_at_qq,
+                    requested_name=raw_at_name,
+                    strict_fuzzy=False,
+                    group_id_override=gid,
+                )
+                if resolved.status == "ambiguous":
+                    cand = "、".join(resolved.candidates)
+                    return await self._finish_admin(
+                        event, action_key, "ambiguous_target",
+                        f"{group_label}里找到多位名字相近的成员（{cand}），怕艾特错人暂未发送；请自然向主人确认要艾特哪一位。",
+                        f"{group_label}里有好几位名字相近的群友（{cand}），主人告诉我具体要艾特哪一位吧～",
+                        identity=identity,
+                    )
+                if resolved.status != "resolved" or not resolved.qq:
+                    hint = f"（{resolved.reason}）" if resolved.reason else ""
+                    return await self._finish_admin(
+                        event, action_key, "invalid_target",
+                        f"在{group_label}没找到要艾特的目标成员{hint}，暂未发送消息。",
+                        f"在{group_label}没找到你想艾特的那位群友呢，确认下群昵称或 QQ 号告诉我吧～",
+                        identity=identity,
+                    )
+                at_qq = resolved.qq
+                at_disp = resolved.display_name or at_qq
+
+        # 组装真实 OneBot 消息段：可选真实 @段 + 可选 QQ 原生小黄脸表情 + 文本。
+        outbound_segs: list[dict] = []
+        if at_qq:
+            outbound_segs.append({"type": "at", "data": {"qq": at_qq}})
+            if raw_msg:
+                outbound_segs.append({"type": "text", "data": {"text": " "}})
+        if raw_msg:
+            face_on = bool(self.config.get("qq_face_enabled", True))
+            face_max = bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
+            if face_on:
+                parsed_segs, _ = parse_qq_face_segments(raw_msg, max_faces=face_max)
+                msg_segs = segments_to_onebot_message(parsed_segs)
+                if isinstance(msg_segs, list) and msg_segs:
+                    outbound_segs.extend(msg_segs)
+                else:
+                    outbound_segs.append({"type": "text", "data": {"text": strip_qq_face_tags(raw_msg)}})
+            else:
+                outbound_segs.append({"type": "text", "data": {"text": strip_qq_face_tags(raw_msg)}})
+
+        poked_ok = False
+        if bool(also_poke) and at_qq and at_qq != normalize_qq(event.get_self_id()):
+            try:
+                await _send_group_poke(bot, gid, at_qq)
+                poked_ok = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.warning("[Q群趣味插件] 跨群传话顺手戳一戳失败：%s", type(error).__name__)
+
+        try:
+            res = await asyncio.wait_for(
+                bot.call_action(
+                    action="send_group_msg",
+                    group_id=int(gid),
+                    message=outbound_segs,
+                ),
+                timeout=10.0,
+            )
+            if isinstance(res, dict) and (
+                res.get("status") == "failed"
+                or (res.get("retcode") is not None and res.get("retcode") != 0)
+            ):
+                raise RuntimeError(extract_action_error_text(res) or "接口返回失败")
+            logger.info(
+                "[Q群趣味插件] 已跨群发送消息：group=%s at=%s poke=%s len=%s operator=%s",
+                gid,
+                at_qq or "-",
+                poked_ok,
+                len(raw_msg),
+                identity.sender_qq,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            detail = extract_action_error_text(error)
+            logger.warning("[Q群趣味插件] 跨群发送消息失败：group=%s err=%s", gid, detail or type(error).__name__)
+            return await self._finish_admin(
+                event, action_key, "failed",
+                f"尝试向{group_label}发送消息失败（可能被禁言或网络波动：{detail[:80] or '未知原因'}）。",
+                f"去{group_label}发消息失败了呢，可能是我在群里被禁言或者刚刚网络卡了一下。",
+                identity=identity,
+            )
+
+        preview = _sanitize_inline_text(strip_qq_face_tags(raw_msg) or raw_msg, 80)
+        at_note = f"并艾特了「{at_disp}」" if at_qq else ""
+        poke_note = "（还顺手戳了一下对方）" if poked_ok else ""
+        return await self._finish_admin(
+            event, action_key, "success",
+            f"已成功在{group_label}发送消息{at_note}{poke_note}，发出的内容是：「{preview or '（仅艾特）'}」。",
+            f"已经去{group_label}帮你说好{at_note}啦～",
+            identity=identity,
         )
 
     async def execute_get_avatar(

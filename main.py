@@ -27,6 +27,7 @@ from .group_admin import (
     PRIVATE_OWNER_CONTROL_KEY,
     QUERY_MEMBER_TOOL,
     RECALL_TOOL,
+    SEND_GROUP_MSG_TOOL,
     SEND_NOTICE_TOOL,
     SET_CARD_TOOL,
     WHOLE_BAN_TOOL,
@@ -1322,6 +1323,34 @@ class QQGroupFunPlugin(Star):
             event, target_qq=target_qq, target_name=target_name, group_id=group_id
         )
 
+    @filter.llm_tool(name=SEND_GROUP_MSG_TOOL)
+    async def send_qq_group_message(
+        self,
+        event: AstrMessageEvent,
+        group_id: str = "",
+        message: str = "",
+        at_target_qq: str = "",
+        at_target_name: str = "",
+        also_poke: bool = False,
+    ) -> str | None:
+        """替固定主人向指定 QQ 群发送一条消息并可选真正 @ 某位群成员（强制身份核验：仅固定主人可用；支持按群名关键词定位群、按昵称免 QQ 号自动 @ 成员、支持附带 [QQ表情:名称]）。
+
+        Args:
+            group_id(string): 目标 QQ 群号或群名关键词（例如“游戏群”“技术群”）；在私聊中必须填写目标群。
+            message(string): 要发送到目标群里的消息正文（按当前自然人设口吻写好要说的话，可自然附带 QQ 表情标签）。
+            at_target_qq(string): 可选；要在群里真正 @ 的成员 QQ 号或群昵称，不需要艾特人时留空（严禁填 all）。
+            at_target_name(string): 可选；要在群里真正 @ 的成员群昵称或 QQ 昵称，由程序自动定位该群成员生成真实 @。
+            also_poke(boolean): 可选；如果主人同时要求戳一下对方再说话则传 true，默认 false。
+        """
+        return await self._get_group_admin().execute_send_group_message(
+            event,
+            group_id=group_id,
+            message=message,
+            at_target_qq=at_target_qq,
+            at_target_name=at_target_name,
+            also_poke=also_poke,
+        )
+
     @filter.llm_tool(name=AVATAR_TOOL)
     async def get_qq_avatar(
         self,
@@ -1608,6 +1637,24 @@ class QQGroupFunPlugin(Star):
             and is_qq
             and (_group_allowed(event, self.config) if gid else is_private_owner_remote)
         )
+        # 跨群发消息/代艾特传话严格仅对固定主人开放（私聊遥控或群内主人远程传话），绝不暴露给非主人。
+        is_owner_verified = bool(
+            owner_qq
+            and (
+                (priv_identity is not None and priv_identity.verified and priv_identity.is_owner)
+                if is_private
+                else (
+                    identify(event, owner_qq, recognize_roles=False).is_owner
+                    if (is_qq and gid)
+                    else False
+                )
+            )
+        )
+        send_group_msg_available = bool(
+            is_qq
+            and is_owner_verified
+            and (is_private_owner_remote if is_private else bool(self.config.get("private_control_enabled", True)))
+        )
         avatar_available = (
             bool(self.config.get("avatar_view_enabled", True))
             and is_qq
@@ -1648,6 +1695,8 @@ class QQGroupFunPlugin(Star):
             to_remove.append(SUMMARY_TOOL)
         if tools.get_tool(POKE_TOOL) and not poke_available:
             to_remove.append(POKE_TOOL)
+        if tools.get_tool(SEND_GROUP_MSG_TOOL) and not send_group_msg_available:
+            to_remove.append(SEND_GROUP_MSG_TOOL)
         if tools.get_tool(AVATAR_TOOL) and not avatar_available:
             to_remove.append(AVATAR_TOOL)
         if tools.get_tool(RECALL_QUERY_TOOL) and not recall_query_available:
@@ -1799,13 +1848,23 @@ class QQGroupFunPlugin(Star):
                     extra_parts.append(part)
                     request._qqfun_recent_speakers_part = part
 
+        if send_group_msg_available and request.func_tool.get_tool(SEND_GROUP_MSG_TOOL):
+            sgm_marker = "_qqfun_send_group_msg_hint_added"
+            if not getattr(request, sgm_marker, False):
+                request.system_prompt = (request.system_prompt or "") + (
+                    "\nQQ 跨群发消息与艾特传话规则：当固定主人让你去指定 QQ 群发消息、传话或艾特某位群友说话"
+                    "（例如“去游戏群艾特一下某某说……”）时，直接调用 send_qq_group_message"
+                    "（填入 group_id、message 及可选 at_target_name/at_target_qq，即可在目标群发出真实 @ 和消息，不要只用戳一戳代替说话）。"
+                )
+                setattr(request, sgm_marker, True)
+
         # 固定主人私聊远程遥控模式：注入精简遥控规则 + 机器人已加群目录（放入 extra_user_content_parts 保护提示词缓存）。
         if is_private_owner_remote:
             pr_marker = "_qqfun_private_remote_hint_added"
             if not getattr(request, pr_marker, False):
                 request.system_prompt = (request.system_prompt or "") + (
                     "\nQQ 主人私聊远程遥控规则：当前为固定主人私聊会话，你可以跨群调用所有已启用的查询与群管工具"
-                    "（查撤回记录、查成员/全群名单、查群公告、生成群聊日报并直接私发给主人、看群头像或群友头像，以及远程禁言/解禁、撤回、踢人、改群昵称、发群公告、全员禁言、点赞、戳一戳）。"
+                    "（查撤回记录、查成员/全群名单、查群公告、生成群聊日报并直接私发给主人、看群头像或群友头像，以及跨群发消息与艾特传话、远程禁言/解禁、撤回、踢人、改群昵称、发群公告、全员禁言、点赞、戳一戳）。"
                     "调用任何群工具时，请把主人提到的群号或群名关键词填入 group_id 参数（参考下方已加群列表，尽量直接填准确群号；查撤回仍仅限标有[已开撤回留存]的群）。"
                 )
                 setattr(request, pr_marker, True)

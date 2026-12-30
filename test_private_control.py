@@ -22,6 +22,7 @@ from .group_admin import (
     PRIVATE_OWNER_CONTROL_KEY,
     QUERY_MEMBER_TOOL,
     RECALL_TOOL,
+    SEND_GROUP_MSG_TOOL,
 )
 from .group_summary import SUMMARY_TOOL
 from .main import LIKE_TOOL, QQGroupFunPlugin
@@ -174,6 +175,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             GET_NOTICE_TOOL,
             SUMMARY_TOOL,
             POKE_TOOL,
+            SEND_GROUP_MSG_TOOL,
             AVATAR_TOOL,
             RECALL_QUERY_TOOL,
             MUSIC_PLAY_TOOL,
@@ -198,7 +200,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
         ev_member = make_private_event("小助手看下游戏群", sender=MEMBER, bot=bot)
         req_member = SimpleNamespace(system_prompt="原人设", func_tool=shared, extra_user_content_parts=[])
         await plugin.prepare_fun_tools(ev_member, req_member)
-        for name in (LIKE_TOOL, *ADMIN_TOOLS, QUERY_MEMBER_TOOL, GET_NOTICE_TOOL, SUMMARY_TOOL, POKE_TOOL, RECALL_QUERY_TOOL):
+        for name in (LIKE_TOOL, *ADMIN_TOOLS, QUERY_MEMBER_TOOL, GET_NOTICE_TOOL, SUMMARY_TOOL, POKE_TOOL, SEND_GROUP_MSG_TOOL, RECALL_QUERY_TOOL):
             self.assertIsNone(req_member.func_tool.get_tool(name), f"非主人私聊不应暴露工具: {name}")
         self.assertEqual(req_member.extra_user_content_parts, [])
 
@@ -401,6 +403,33 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ev_poke.get_extra(ADMIN_RESULT_KEY), ("poke", "success"))
             bot.call_action.assert_any_await(action="group_poke", group_id=int(remote_gid), user_id=int(TARGET))
 
+            # 5.5 私聊跨群发消息并真正 @ 群友（含 QQ 原生表情与可选顺手戳一下），并验证禁止 @全体
+            bot.call_action.reset_mock()
+            ev_say = make_private_event("小助手去游戏群艾特一下小捣蛋，求求和主人一起玩游戏", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_say)
+            await plugin.send_qq_group_message(
+                ev_say,
+                group_id="游戏群",
+                message="求求和主人一起玩游戏呀[QQ表情:可爱]",
+                at_target_name="小捣蛋",
+                also_poke=True,
+            )
+            self.assertEqual(ev_say.get_extra(ADMIN_RESULT_KEY), ("send_group_msg", "success"))
+            bot.call_action.assert_any_await(action="group_poke", group_id=int(recall_gid), user_id=int(TARGET))
+            say_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"]
+            self.assertEqual(len(say_calls), 1)
+            self.assertEqual(say_calls[0].kwargs["group_id"], int(recall_gid))
+            sent_segs = say_calls[0].kwargs["message"]
+            self.assertEqual(sent_segs[0], {"type": "at", "data": {"qq": TARGET}})
+            self.assertIn({"type": "face", "data": {"id": 21}}, sent_segs)
+            self.assertTrue(any(s.get("type") == "text" and "求求和主人一起玩游戏呀" in s.get("data", {}).get("text", "") for s in sent_segs))
+
+            # 禁止借跨群发消息艾特全体成员
+            ev_at_all = make_private_event("小助手去游戏群艾特全体", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_at_all)
+            await plugin.send_qq_group_message(ev_at_all, group_id="游戏群", message="测试", at_target_qq="all")
+            self.assertEqual(ev_at_all.get_extra(ADMIN_RESULT_KEY), ("send_group_msg", "protected_target"))
+
             ev_kick = make_private_event("小助手把大本营群的小捣蛋踢了", sender=OWNER, bot=bot)
             await plugin.gate_private_chat(ev_kick)
             await plugin.kick_qq_member(ev_kick, target_name="小捣蛋", group_id="大本营群")
@@ -437,15 +466,17 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(priv_av), 1)
                 self.assertEqual(priv_av[0].kwargs["user_id"], int(OWNER))
 
-            # 8. 纵深防御：非主人即使绕过门禁直接调用私聊群管或查群工具，也必须被强制拒绝且 0 操作
+            # 8. 纵深防御：非主人即使绕过门禁直接调用私聊群管、跨群发消息或查群工具，也必须被强制拒绝且 0 操作
             bot.call_action.reset_mock()
             ev_bad = make_private_event("小助手把大本营群小捣蛋禁言", sender=MEMBER, bot=bot)
             await plugin.ban_qq_member(ev_bad, target_name="小捣蛋", duration_seconds=600, group_id="大本营群")
             self.assertEqual(ev_bad.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
+            await plugin.send_qq_group_message(ev_bad, group_id="大本营群", message="冒充主人发消息", at_target_name="小捣蛋")
+            self.assertEqual(ev_bad.get_extra(ADMIN_RESULT_KEY), ("send_group_msg", "permission_denied"))
             res_bad_mem = await plugin.query_qq_member(ev_bad, query="小捣蛋", group_id="大本营群")
             self.assertIn("仅限固定主人", res_bad_mem)
             self.assertEqual(
-                [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"], []
+                [c for c in bot.call_action.await_args_list if c.kwargs.get("action") in ("set_group_ban", "send_group_msg")], []
             )
             await plugin.group_admin.close()
 
