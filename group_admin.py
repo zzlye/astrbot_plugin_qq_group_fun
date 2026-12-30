@@ -3598,43 +3598,31 @@ class GroupAdminService:
         at_target_name: str = "",
         also_poke: bool = False,
         reply_message_id: str = "",
-    ) -> None:
-        """向指定 QQ 群发送消息并可选引用回复与真正 @ 指定成员（严格仅限固定主人使用，严禁 @全体）。"""
+    ) -> str:
+        """向指定 QQ 群发送消息并可选引用回复与真正 @ 指定成员（仅固定主人可用；返回结果给带完整上下文的主模型自然汇报）。"""
         action_key = "send_group_msg"
+
+        def _ret(status: str, text: str) -> str:
+            event.set_extra(ADMIN_RESULT_KEY, (action_key, status))
+            return text
+
         if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
-            logger.warning("[Q群趣味插件] 拦截同轮重复调用跨群发消息工具并结束循环")
-            if not event.get_extra(DELIVERED_REPLY_KEY):
-                fallback = (
-                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
-                    or "刚才已经帮你在群里发过这条消息啦～"
-                )
-                await deliver_action_reply(
-                    event,
-                    fallback,
-                    qq_face_enabled=bool(self.config.get("qq_face_enabled", True)),
-                    qq_face_max=bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2),
-                )
-            return None
+            logger.warning("[Q群趣味插件] 拦截同轮重复调用跨群发消息工具")
+            return "本轮已经向目标群发送过这条消息了，请直接用平时口吻向主人简短汇报即可，不要重复发送。"
 
         event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
         owner_qq = self.config.get("owner_qq", "")
         if event.get_platform_name() != "aiocqhttp":
-            return await self._finish_admin(
-                event, action_key, "group_denied",
-                "当前不是 QQ 平台，无法向 QQ 群发送消息。",
-                "目前只在 QQ 上支持跨群发消息哦。",
-            )
+            return _ret("group_denied", "当前不是 QQ 平台，无法向 QQ 群发送消息。")
 
         identity = await resolve_verified_identity(event, owner_qq)
         if not (identity.verified and identity.is_owner):
-            return await self._finish_admin(
-                event, action_key, "permission_denied",
-                "跨群发消息与代为艾特传话仅限固定主人使用，当前发言者不是固定主人，已拒绝执行。",
-                "帮着去指定群发消息和艾特人只听固定主人的安排哦。",
-                identity=identity,
+            return _ret(
+                "permission_denied",
+                "权限不足：跨群发消息与代为艾特传话仅限固定主人使用，已拒绝执行。",
             )
 
-        ok, gid, group_label, is_remote, err_st, err_sum, err_fb = await self._resolve_operation_group(
+        ok, gid, group_label, _, err_st, err_sum, _ = await self._resolve_operation_group(
             event,
             identity,
             group_id,
@@ -3642,37 +3630,26 @@ class GroupAdminService:
             allow_cross_group_in_group=True,
         )
         if not ok:
-            return await self._finish_admin(
-                event, action_key, err_st, err_sum, err_fb, identity=identity
-            )
+            return _ret(err_st, err_sum)
 
         bot = getattr(event, "bot", None)
         if bot is None:
-            return await self._finish_admin(
-                event, action_key, "offline",
-                "QQ 连接暂时不在，未能发送群消息。",
-                "QQ 暂时没连上，消息没发出去呢。",
-                identity=identity,
-            )
+            return _ret("offline", "QQ 连接暂时不在，未能发送群消息。")
 
         raw_msg = str(message or "").strip()[:1000]
         raw_at_qq = str(at_target_qq or "").strip()
         raw_at_name = str(at_target_name or "").strip()
         if not raw_msg and not raw_at_qq and not raw_at_name:
-            return await self._finish_admin(
-                event, action_key, "empty_content",
-                "没有提供要发送到群里的消息内容或艾特对象，因此没有发送；请自然询问主人想在群里说什么。",
-                f"想让我在{group_label}里发点什么呀？告诉我内容我就去说～",
-                identity=identity,
+            return _ret(
+                "empty_content",
+                f"没有提供要发送到{group_label}的消息内容或艾特对象，因此尚未发送；请自然询问主人想在群里说什么。",
             )
 
         # 安全护栏：严禁借此工具触发 @全体成员。
         if raw_at_qq.lower() in {"all", "全体", "全体成员"} or raw_at_name.lower() in {"all", "全体", "全体成员"}:
-            return await self._finish_admin(
-                event, action_key, "protected_target",
-                "为防误炸群聊，跨群传话不支持艾特全体成员，请指定具体群友或直接发普通消息。",
-                "跨群传话不能艾特全体成员哦，想艾特哪位群友直接告诉我名字就行～",
-                identity=identity,
+            return _ret(
+                "protected_target",
+                "为防误炸群聊，跨群传话不支持艾特全体成员，尚未发送；请指定具体群友或直接发普通消息。",
             )
 
         at_qq = ""
@@ -3691,19 +3668,15 @@ class GroupAdminService:
                 )
                 if resolved.status == "ambiguous":
                     cand = "、".join(resolved.candidates)
-                    return await self._finish_admin(
-                        event, action_key, "ambiguous_target",
+                    return _ret(
+                        "ambiguous_target",
                         f"{group_label}里找到多位名字相近的成员（{cand}），怕艾特错人暂未发送；请自然向主人确认要艾特哪一位。",
-                        f"{group_label}里有好几位名字相近的群友（{cand}），主人告诉我具体要艾特哪一位吧～",
-                        identity=identity,
                     )
                 if resolved.status != "resolved" or not resolved.qq:
                     hint = f"（{resolved.reason}）" if resolved.reason else ""
-                    return await self._finish_admin(
-                        event, action_key, "invalid_target",
+                    return _ret(
+                        "invalid_target",
                         f"在{group_label}没找到要艾特的目标成员{hint}，暂未发送消息。",
-                        f"在{group_label}没找到你想艾特的那位群友呢，确认下群昵称或 QQ 号告诉我吧～",
-                        identity=identity,
                     )
                 at_qq = resolved.qq
                 at_disp = resolved.display_name or at_qq
@@ -3767,22 +3740,19 @@ class GroupAdminService:
         except Exception as error:
             detail = extract_action_error_text(error)
             logger.warning("[Q群趣味插件] 跨群发送消息失败：group=%s err=%s", gid, detail or type(error).__name__)
-            return await self._finish_admin(
-                event, action_key, "failed",
-                f"尝试向{group_label}发送消息失败（可能被禁言或网络波动：{detail[:80] or '未知原因'}）。",
-                f"去{group_label}发消息失败了呢，可能是我在群里被禁言或者刚刚网络卡了一下。",
-                identity=identity,
+            return _ret(
+                "failed",
+                f"尝试向{group_label}发送消息失败（可能被禁言或网络波动：{detail[:80] or '未知原因'}），消息未发出，请如实告知主人。",
             )
 
         preview = _sanitize_inline_text(strip_qq_face_tags(raw_msg) or raw_msg, 80)
-        at_note = f"并艾特了「{at_disp}」" if at_qq else ""
+        at_note = f"并艾特了群友「{at_disp}」" if at_qq else "（未艾特任何人）"
         reply_note = "（已引用对方原消息）" if (clean_reply_mid and clean_reply_mid.lstrip("-").isdigit()) else ""
         poke_note = "（还顺手戳了一下对方）" if poked_ok else ""
-        return await self._finish_admin(
-            event, action_key, "success",
-            f"已成功在{group_label}发送消息{at_note}{reply_note}{poke_note}，发出的内容是：「{preview or '（仅艾特）'}」。",
-            f"已经去{group_label}帮你说好{at_note}啦～",
-            identity=identity,
+        return _ret(
+            "success",
+            f"已成功向 QQ 群{group_label}发送群消息{at_note}{reply_note}{poke_note}，实际发到群里的内容是：「{preview or '（仅艾特）'}」。"
+            "请直接结合你和主人的当前私聊上下文，用平时人设口吻简短告知主人已发到该群即可，切勿重复调用发送工具。",
         )
 
     def _resolve_astrbot_group_context_count(self, event, group_id: str) -> int:
@@ -5165,6 +5135,12 @@ class GroupAdminService:
         gid = normalize_qq(event.get_group_id())
         face_on = bool(self.config.get("qq_face_enabled", True))
         face_max = bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
+        aliases = normalize_word_list(self.config.get("bot_aliases", []))
+        alias_guard = (
+            f"你自己的常用称呼是「{' / '.join(aliases[:4])}」，发言者叫这个称呼是在叫你本人，切勿把你自己的称呼误说成被操作或收消息的对象。"
+            if aliases
+            else ""
+        )
         reply = await compose_natural_action_reply(
             self.context,
             event,
@@ -5173,6 +5149,7 @@ class GroupAdminService:
             identity=identity,
             owner_qq=owner_qq,
             recent_context=self.format_recent_messages(gid),
+            extra_rule=alias_guard,
             known_names=self._known_names,
             timeout_seconds=bounded_int(
                 self.config.get("active_reply_timeout_seconds", 20), 5, 60, 25

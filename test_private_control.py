@@ -464,7 +464,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
 
             ev_say = make_private_event("小助手去游戏群艾特一下小捣蛋，求求和主人一起玩游戏", sender=OWNER, bot=bot)
             await plugin.gate_private_chat(ev_say)
-            await plugin.send_qq_group_message(
+            res_say = await plugin.send_qq_group_message(
                 ev_say,
                 group_id="游戏群",
                 message="才不是真人啦，真是小助手本人替主人约你玩游戏[QQ表情:可爱]",
@@ -472,7 +472,13 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
                 also_poke=True,
                 reply_message_id="71002",
             )
+            self.assertIsInstance(res_say, str)
+            self.assertIn("已成功向 QQ 群", res_say)
+            self.assertIn("小捣蛋", res_say)
             self.assertEqual(ev_say.get_extra(ADMIN_RESULT_KEY), ("send_group_msg", "success"))
+            # 验证同轮第二次调用防重发锁直接拦截，绝不发第二遍
+            res_say_dup = await plugin.send_qq_group_message(ev_say, group_id="游戏群", message="重复发送")
+            self.assertIn("不要重复发送", res_say_dup)
             bot.call_action.assert_any_await(action="group_poke", group_id=int(recall_gid), user_id=int(TARGET))
             say_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"]
             self.assertEqual(len(say_calls), 1)

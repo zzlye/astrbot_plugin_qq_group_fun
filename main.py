@@ -1334,7 +1334,7 @@ class QQGroupFunPlugin(Star):
         at_target_name: str = "",
         also_poke: bool = False,
         reply_message_id: str = "",
-    ) -> str | None:
+    ) -> str:
         """替固定主人向指定 QQ 群发送一条消息，支持引用回复具体某条消息与真正 @ 某位群成员（仅固定主人可用；私聊里回复群友前应先调用 read_qq_group_messages 看清群内最新上下文）。
 
         Args:
@@ -1361,20 +1361,18 @@ class QQGroupFunPlugin(Star):
         event: AstrMessageEvent,
         group_id: str = "",
         count: int = 0,
-        include_images: bool = True,
     ):
-        """只读查看目标 QQ 群最近的原始聊天上下文（默认沿用 AstrBot 的群聊上下文条数配置；含机器人自己发的话、群友最新回复、msg_id 及最新 1~2 张图片画面；仅固定主人可用，不发日报图不中断回复流程）。
+        """只读查看目标 QQ 群最近的完整原始聊天上下文与最新图片画面（默认严格按 AstrBot 配置的群聊上下文条数读取，自动附带群友最新发的 1~2 张图片供你直接看图；仅固定主人可用，不发日报图不中断回复流程）。
 
         Args:
             group_id(string): 目标 QQ 群号或群名关键词（如“游戏群”“技术群”）；在私聊中必填，群聊内留空查当前群。
-            count(int): 读取最近多少条群聊消息；传 0 自动沿用 AstrBot 配置的群聊上下文条数。
-            include_images(boolean): 是否一并查看最近消息中最新的 1~2 张图片画面，默认 true。
+            count(int): 读取条数；平时一律传 0 以完整沿用 AstrBot 配置的群聊上下文条数（不要自己缩小成 10），仅当主人明确指定条数时才填具体数字。
         """
         return await self._get_group_admin().execute_read_group_messages(
             event,
             group_id=group_id,
             count=count,
-            include_images=include_images,
+            include_images=True,
         )
 
     @filter.llm_tool(name=AVATAR_TOOL)
@@ -1884,10 +1882,9 @@ class QQGroupFunPlugin(Star):
             if not getattr(request, sgm_marker, False):
                 request.system_prompt = (request.system_prompt or "") + (
                     "\nQQ 跨群看上下文与发消息规则："
-                    "1. 当固定主人让你“看看某群最近在聊啥 / 某某刚才说了什么 / 去群里回复一下他 / 继续接话”时，"
-                    "必须先调用只读工具 read_qq_group_messages 读取目标群最近原始聊天记录（包含对方最新发言、图片画面与 msg_id），"
-                    "严禁拿 summarize_qq_group_chat（群聊日报）来代替查看聊天上下文！"
-                    "2. 看清群内最新上下文后，如需在群里发消息、接话、传话或艾特回复某人，立即调用 send_qq_group_message"
+                    "1. 你拥有跨群直接查看目标 QQ 群完整聊天记录与最新图片画面的能力！当固定主人问“某群最近在聊啥 / 某某刚才回了什么 / 他发了什么图 / 你能看到他的什么 / 去群里回复一下他 / 继续接话”时，"
+                    "必须调用只读工具 read_qq_group_messages（count 传 0 即可自动完整读取 AstrBot 配置的上下文条数并自动附带最新图片），严禁对主人说“看不到他的聊天内容”，也严禁拿 summarize_qq_group_chat（群聊日报）来代替查看聊天上下文！"
+                    "2. 看清群内最新上下文和图片画面后，如需在群里发消息、接话、传话或艾特回复某人，立即调用 send_qq_group_message"
                     "（填入 group_id、结合最新上下文写出的针对性 message，以及可选 reply_message_id 引用原消息与 at_target_qq/at_target_name 真实艾特对方，不要只用戳一戳代替说话）。"
                 )
                 setattr(request, sgm_marker, True)
