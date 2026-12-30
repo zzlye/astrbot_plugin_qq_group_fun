@@ -115,6 +115,24 @@
     "type": "bool",
     "default": true
   },
+  "private_control_enabled": {
+    "description": "启用主人私聊远程遥控群功能",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，固定主人在 QQ 私聊里叫机器人称呼即可跨群查撤回图文、查成员/全群名单、查群公告、生成群聊日报私发、看群/成员头像，并可远程执行禁言/解禁、撤回、踢人、改群昵称、发群公告、全员禁言、点赞与戳一戳（支持直接报群名关键词或群号）。"
+  },
+  "private_owner_only": {
+    "description": "QQ 私聊仅响应固定主人（屏蔽非主人私聊）",
+    "type": "bool",
+    "default": true,
+    "hint": "开启且已配置“主人 QQ 号”时，非固定主人的 QQ 私聊一律静默不响应，也不会暴露任何控群或查群能力；若“主人 QQ 号”留空则自动不拦截。"
+  },
+  "private_require_alias": {
+    "description": "QQ 私聊必须叫机器人称呼才触发",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，固定主人发私聊时也必须在消息里提到“机器人称呼/唤醒词”（句首或句中带都算），未叫称呼的私聊消息静默不响应；若称呼留空则自动沿用 AstrBot 的人名唤醒词。"
+  },
   "group_notice_enabled": {
     "description": "启用查看群公告",
     "type": "bool",

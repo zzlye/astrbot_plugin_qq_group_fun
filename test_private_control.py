@@ -1,0 +1,454 @@
+"""验证主人私聊门禁、称呼触发、跨群群名解析、全功能远程遥控及群内撤回私发文字修复。"""
+
+import io
+from pathlib import Path
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from PIL import Image as PILImage
+
+from astrbot.api.message_components import Plain
+from astrbot.core.agent.tool import FunctionTool, ToolSet
+from astrbot.core.provider.register import llm_tools
+
+from .group_admin import (
+    ADMIN_RESULT_KEY,
+    ADMIN_TOOLS,
+    AVATAR_TOOL,
+    GET_NOTICE_TOOL,
+    POKE_TOOL,
+    PRIVATE_OWNER_CONTROL_KEY,
+    QUERY_MEMBER_TOOL,
+    RECALL_TOOL,
+)
+from .group_summary import SUMMARY_TOOL
+from .main import LIKE_TOOL, QQGroupFunPlugin
+from .music_player import MUSIC_LYRICS_TOOL, MUSIC_PLAY_TOOL
+from .recall_archive import RECALL_QUERY_TOOL, RecallArchiveService
+from .test_group_admin import (
+    BOT,
+    GROUP,
+    MEMBER,
+    OWNER,
+    TARGET,
+    make_group_event,
+    make_plugin,
+)
+
+
+def make_private_event(
+    text: str,
+    *,
+    sender: str = OWNER,
+    bot=None,
+    stripped_message_str: str | None = None,
+    with_send: bool = True,
+):
+    """构造隔离的 QQ 私聊事件，模拟 OneBot FriendMessage 原始载荷与 AstrBot 唤醒标记。"""
+    parts = [Plain(text)] if text else []
+    extras = {}
+    results = {}
+    raw = {
+        "post_type": "message",
+        "message_type": "private",
+        "sub_type": "friend",
+        "user_id": int(sender),
+        "self_id": int(BOT),
+        "sender": {"user_id": int(sender), "nickname": f"用户{sender[-2:]}"},
+        "message_id": 990001,
+    }
+    msg_obj = SimpleNamespace(raw_message=raw, message=parts, message_id="990001")
+    ev = SimpleNamespace(
+        message_obj=msg_obj,
+        message_str=text if stripped_message_str is None else stripped_message_str,
+        unified_msg_origin=f"default:FriendMessage:{sender}",
+        is_wake=False,
+        is_at_or_wake_command=False,
+        call_llm=False,
+        _stopped=False,
+        get_platform_name=lambda: "aiocqhttp",
+        get_group_id=lambda: "",
+        get_sender_id=lambda: sender,
+        get_self_id=lambda: BOT,
+        get_messages=lambda: parts,
+        get_extra=lambda key, default=None: extras.get(key, default),
+        set_extra=lambda key, value: extras.__setitem__(key, value),
+        plain_result=lambda t: SimpleNamespace(text=t),
+        chain_result=lambda segs: SimpleNamespace(chain=list(segs)),
+        set_result=lambda value: results.__setitem__("result", value),
+        get_result=lambda: results.get("result"),
+        clear_result=lambda: results.pop("result", None),
+        should_call_llm=lambda flag: setattr(ev, "call_llm", flag),
+        stop_event=lambda: setattr(ev, "_stopped", True),
+        is_stopped=lambda: ev._stopped,
+        bot=bot,
+    )
+    if with_send:
+        ev.send = AsyncMock()
+    return ev
+
+
+def _make_sample_jpeg() -> bytes:
+    """生成最小有效 JPEG 字节，用于头像与撤回图测试。"""
+    buf = io.BytesIO()
+    PILImage.new("RGB", (64, 64), (100, 150, 220)).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_gate_owner_only_and_alias_trigger_start_or_middle(self):
+        """验证私聊门禁：非主人静默拦截、主人未叫称呼静默拦截、主人句首或句中叫称呼均可唤醒解锁控群。"""
+        plugin = make_plugin(
+            {
+                "owner_qq": OWNER,
+                "bot_aliases": ["小助手"],
+                "private_control_enabled": True,
+                "private_owner_only": True,
+                "private_require_alias": True,
+            }
+        )
+
+        # 1. 非主人即使叫了机器人称呼且已通过前缀唤醒，仍被强制静默拦截
+        ev_stranger = make_private_event("小助手帮我查一下游戏群", sender=MEMBER)
+        ev_stranger.is_wake = True
+        ev_stranger.is_at_or_wake_command = True
+        await plugin.gate_private_chat(ev_stranger)
+        self.assertFalse(ev_stranger.is_wake)
+        self.assertFalse(ev_stranger.is_at_or_wake_command)
+        self.assertTrue(ev_stranger.call_llm)  # AstrBot 中 call_llm=True 表示跳过默认 LLM
+        self.assertTrue(ev_stranger.is_stopped())
+        self.assertFalse(ev_stranger.get_extra(PRIVATE_OWNER_CONTROL_KEY, False))
+
+        # 2. 固定主人未叫机器人称呼 -> 静默拦截不响应
+        ev_owner_no_alias = make_private_event("查一下游戏群撤回了什么", sender=OWNER)
+        await plugin.gate_private_chat(ev_owner_no_alias)
+        self.assertFalse(ev_owner_no_alias.is_wake)
+        self.assertFalse(ev_owner_no_alias.is_at_or_wake_command)
+        self.assertTrue(ev_owner_no_alias.call_llm)
+        self.assertTrue(ev_owner_no_alias.is_stopped())
+        self.assertFalse(ev_owner_no_alias.get_extra(PRIVATE_OWNER_CONTROL_KEY, False))
+
+        # 3. 固定主人在句中提及称呼 -> 自动唤醒并解锁私聊遥控
+        ev_owner_mid = make_private_event("帮我看下游戏群，小助手，刚才谁撤回了", sender=OWNER)
+        await plugin.gate_private_chat(ev_owner_mid)
+        self.assertTrue(ev_owner_mid.is_wake)
+        self.assertTrue(ev_owner_mid.is_at_or_wake_command)
+        self.assertFalse(ev_owner_mid.call_llm)  # call_llm=False 表示放行默认 LLM
+        self.assertFalse(ev_owner_mid.is_stopped())
+        self.assertTrue(ev_owner_mid.get_extra(PRIVATE_OWNER_CONTROL_KEY, False))
+
+        # 4. 固定主人在句首提及称呼（即便 AstrBot 已把 message_str 里的前缀剥离）-> 正常唤醒
+        ev_owner_start = make_private_event(
+            "小助手看下游戏群公告", sender=OWNER, stripped_message_str="看下游戏群公告"
+        )
+        await plugin.gate_private_chat(ev_owner_start)
+        self.assertTrue(ev_owner_start.is_wake)
+        self.assertTrue(ev_owner_start.is_at_or_wake_command)
+        self.assertFalse(ev_owner_start.call_llm)
+        self.assertTrue(ev_owner_start.get_extra(PRIVATE_OWNER_CONTROL_KEY, False))
+
+    async def test_prepare_fun_tools_private_owner_gets_all_tools_and_group_directory_while_stranger_stripped(self):
+        """验证私聊工具裁剪：固定主人带称呼可拿到全套群工具与群目录，非主人私聊绝不暴露任何跨群工具。"""
+        groups = [
+            {"group_id": 200000001, "group_name": "测试交流群", "member_count": 50},
+            {"group_id": 200000002, "group_name": "游戏同好交流群", "member_count": 88},
+        ]
+        bot = SimpleNamespace(call_action=AsyncMock(return_value=groups))
+        plugin = make_plugin(
+            {
+                "owner_qq": OWNER,
+                "bot_aliases": ["小助手"],
+                "private_control_enabled": True,
+                "private_require_alias": True,
+                "recall_archive_enabled": True,
+                "recall_archive_group_whitelist": ["200000002"],
+                "group_admin_whitelist": ["200000001"],
+            }
+        )
+        all_names = (
+            LIKE_TOOL,
+            *ADMIN_TOOLS,
+            QUERY_MEMBER_TOOL,
+            GET_NOTICE_TOOL,
+            SUMMARY_TOOL,
+            POKE_TOOL,
+            AVATAR_TOOL,
+            RECALL_QUERY_TOOL,
+            MUSIC_PLAY_TOOL,
+            MUSIC_LYRICS_TOOL,
+        )
+        shared = ToolSet(tools=[FunctionTool(name=n, description="测试", parameters={}) for n in all_names])
+
+        # 1. 固定主人私聊带称呼 -> 全套工具保留，且群目录注入在 extra_user_content_parts 中
+        ev_owner = make_private_event("小助手看下游戏群", sender=OWNER, bot=bot)
+        await plugin.gate_private_chat(ev_owner)
+        req_owner = SimpleNamespace(system_prompt="原人设", func_tool=shared, extra_user_content_parts=[])
+        await plugin.prepare_fun_tools(ev_owner, req_owner)
+        for name in all_names:
+            self.assertIsNotNone(req_owner.func_tool.get_tool(name), f"主人私聊缺少工具: {name}")
+        self.assertIn("主人私聊远程遥控规则", req_owner.system_prompt)
+        self.assertEqual(len(req_owner.extra_user_content_parts), 1)
+        dir_text = req_owner.extra_user_content_parts[0].text
+        self.assertIn("测试交流群(200000001)", dir_text)
+        self.assertIn("游戏同好交流群(200000002)[已开撤回留存]", dir_text)
+
+        # 2. 非主人私聊 -> 所有跨群查询与群管工具一律裁剪干净
+        ev_member = make_private_event("小助手看下游戏群", sender=MEMBER, bot=bot)
+        req_member = SimpleNamespace(system_prompt="原人设", func_tool=shared, extra_user_content_parts=[])
+        await plugin.prepare_fun_tools(ev_member, req_member)
+        for name in (LIKE_TOOL, *ADMIN_TOOLS, QUERY_MEMBER_TOOL, GET_NOTICE_TOOL, SUMMARY_TOOL, POKE_TOOL, RECALL_QUERY_TOOL):
+            self.assertIsNone(req_member.func_tool.get_tool(name), f"非主人私聊不应暴露工具: {name}")
+        self.assertEqual(req_member.extra_user_content_parts, [])
+
+    async def test_group_recall_private_mode_forwards_pure_text_and_reports_failure_honestly(self):
+        """验证群内说“他撤回了什么私聊我”即使纯文字无图也会真正发私聊，失败时如实报错绝不谎称已发。"""
+        with tempfile.TemporaryDirectory() as td:
+            bot = SimpleNamespace(call_action=AsyncMock(return_value={"status": "ok", "retcode": 0}))
+            plugin = make_plugin(
+                {
+                    "owner_qq": OWNER,
+                    "recall_archive_enabled": True,
+                    "recall_archive_group_whitelist": [GROUP],
+                }
+            )
+            plugin.group_admin.recall_archive = RecallArchiveService(plugin.config, storage_dir=td)
+            plugin.group_admin.recall_archive.stage_group_message(
+                group_id=GROUP,
+                message_id="55001",
+                sender_qq=TARGET,
+                sender_name="纯文字群友",
+                text="一条纯文字撤回内容",
+                image_components=[],
+            )
+            await plugin.group_admin.recall_archive.archive_recalled_message(
+                group_id=GROUP,
+                message_id="55001",
+                sender_qq=TARGET,
+                sender_name="纯文字群友",
+            )
+
+            # 1. 成功私聊转发纯文字撤回记录
+            ev_ok = make_group_event([Plain("他撤回了什么私聊我")], sender=OWNER, role="owner", bot=bot)
+            res_ok = await plugin.query_qq_recalled_messages(ev_ok, send_images="private")
+            self.assertIsInstance(res_ok, str)
+            self.assertIn("私聊送达状态：成功", res_ok)
+            priv_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+            self.assertEqual(len(priv_calls), 1)
+            self.assertEqual(priv_calls[0].kwargs["user_id"], int(OWNER))
+            self.assertIn("一条纯文字撤回内容", priv_calls[0].kwargs["message"])
+
+            # 2. 私聊发送失败（例如未加好友 retcode != 0）时如实报告失败，严禁假称已私聊
+            bot.call_action = AsyncMock(return_value={"status": "failed", "retcode": 1200, "wording": "不是好友"})
+            res_fail = await plugin.query_qq_recalled_messages(ev_ok, send_images="private")
+            self.assertIn("私聊送达状态：失败", res_fail)
+            self.assertIn("不是好友", res_fail)
+            await plugin.group_admin.close()
+
+    async def test_private_owner_remote_control_by_group_name_across_all_features(self):
+        """验证主人在私聊报群名关键词可远程查撤回、查成员、查公告、禁言、撤回、踢人、改昵称、发公告、全员禁言、戳人、点赞、看头像与拉群聊总结。"""
+        remote_gid = "300000009"
+        recall_gid = "300000010"
+        groups = [
+            {"group_id": int(remote_gid), "group_name": "测试大本营交流群", "member_count": 30},
+            {"group_id": int(recall_gid), "group_name": "游戏同好交流群", "member_count": 40},
+            {"group_id": 300000011, "group_name": "同名分群A", "member_count": 10},
+            {"group_id": 300000012, "group_name": "同名分群B", "member_count": 10},
+        ]
+        members = [
+            {"user_id": int(OWNER), "nickname": "大主人", "card": "大主人", "role": "owner"},
+            {"user_id": int(TARGET), "nickname": "小捣蛋", "card": "小捣蛋同学", "role": "member"},
+        ]
+
+        async def fake_action(action, **kw):
+            if action == "get_group_list":
+                return groups
+            if action == "get_group_member_list":
+                return members
+            if action == "get_group_member_info":
+                uid = int(kw.get("user_id", 0))
+                for m in members:
+                    if m["user_id"] == uid:
+                        return m
+                return {"user_id": uid, "nickname": str(uid), "card": "", "role": "member"}
+            if action == "_get_group_notice":
+                return [{"notice_id": "n1", "sender_id": int(OWNER), "publish_time": 1700000000, "message": {"text": "今晚九点集合"}}]
+            if action == "get_group_msg_history":
+                return {
+                    "messages": [
+                        {"message_id": 70001, "time": 1700000001, "real_seq": 1, "sender": {"user_id": int(TARGET), "card": "小捣蛋"}, "message": [{"type": "text", "data": {"text": "哈哈哈哈今天打游戏"}}]},
+                        {"message_id": 70002, "time": 1700000002, "real_seq": 2, "sender": {"user_id": int(OWNER), "card": "大主人"}, "message": [{"type": "text", "data": {"text": "准备开黑了"}}]},
+                        {"message_id": 70003, "time": 1700000003, "real_seq": 3, "sender": {"user_id": int(TARGET), "card": "小捣蛋"}, "message": [{"type": "text", "data": {"text": "马上上号"}}]},
+                    ]
+                }
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        summary_provider = SimpleNamespace(
+            text_chat=AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text='{"title":"开黑日报","overview":"大家在约打游戏","topics":[{"name":"约开黑","summary":"商量上号","participants":["小捣蛋","大主人"]}],"highlights":[],"image_prompt":""}'
+                )
+            )
+        )
+        reply_provider = SimpleNamespace(
+            text_chat=AsyncMock(return_value=SimpleNamespace(completion_text="好嘞，远程处理完啦～"))
+        )
+        ctx = SimpleNamespace(
+            get_provider_by_id=lambda pid: summary_provider if pid == "judge-model" else None,
+            get_using_provider_async=AsyncMock(return_value=reply_provider),
+            persona_mgr=None,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            # 注意：remote_gid 刻意不在 group_admin_whitelist / summary_group_whitelist / group_whitelist 中，
+            # 验证固定主人私聊远程遥控可跨白名单操作机器人所在的任意群；查撤回仍仅限 recall_archive_group_whitelist。
+            plugin = make_plugin(
+                {
+                    "owner_qq": OWNER,
+                    "bot_aliases": ["小助手"],
+                    "private_control_enabled": True,
+                    "private_owner_only": True,
+                    "private_require_alias": True,
+                    "group_admin_whitelist": [GROUP],
+                    "group_whitelist": [GROUP],
+                    "summary_group_whitelist": [GROUP],
+                    "summary_output_mode": "text",
+                    "recall_archive_enabled": True,
+                    "recall_archive_group_whitelist": [recall_gid],
+                },
+                context=ctx,
+            )
+            plugin.group_admin.recall_archive = RecallArchiveService(plugin.config, storage_dir=td)
+            plugin.group_admin.recall_archive.stage_group_message(
+                group_id=recall_gid,
+                message_id="88001",
+                sender_qq=TARGET,
+                sender_name="小捣蛋同学",
+                text="偷偷发了张图",
+                image_components=[f"base64://{__import__('base64').b64encode(_make_sample_jpeg()).decode()}"],
+            )
+            await plugin.group_admin.recall_archive.archive_recalled_message(
+                group_id=recall_gid,
+                message_id="88001",
+                sender_qq=TARGET,
+                sender_name="小捣蛋同学",
+            )
+
+            # 1. 重名群名模糊查询返回歧义提示，防止操作错群
+            amb = await plugin.group_admin.resolve_target_group(bot, "同名分群")
+            self.assertEqual(amb.status, "ambiguous")
+            self.assertEqual(len(amb.candidates), 2)
+
+            # 2. 私聊按群名关键词“游戏群”查撤回并私发撤回原图
+            ev_recall_q = make_private_event("小助手看下游戏群小捣蛋撤回了什么发我下", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_recall_q)
+            res_rq = await plugin.query_qq_recalled_messages(
+                ev_recall_q, target_name="小捣蛋", group_id="游戏群", send_images="private"
+            )
+            self.assertTrue(hasattr(res_rq, "content"))
+            self.assertIn("偷偷发了张图", res_rq.content[0].text)
+            self.assertIn("已将这 1 张撤回原图发送到你的私聊", res_rq.content[0].text)
+
+            # 3. 查撤回仍仅限开了撤回留存的群：查询未开启撤回留存的“大本营群”应准确提示未在撤回留存白名单中
+            res_rq_unarchived = await plugin.query_qq_recalled_messages(
+                ev_recall_q, group_id="大本营"
+            )
+            self.assertIsInstance(res_rq_unarchived, str)
+            self.assertIn("未在撤回图文留存白名单中", res_rq_unarchived)
+
+            # 4. 私聊跨群查成员、查公告（按群名“大本营群”，无需在白名单）
+            res_mem = await plugin.query_qq_member(ev_recall_q, query="小捣蛋", group_id="大本营群")
+            self.assertIn(TARGET, res_mem)
+            res_notice = await plugin.get_qq_group_notice(ev_recall_q, group_id="大本营群")
+            self.assertIn("今晚九点集合", res_notice)
+
+            # 5. 私聊跨群执行禁言、改昵称、发公告、全员禁言、撤回、踢人、戳一戳、主页点赞
+            ev_ban = make_private_event("小助手把大本营群的小捣蛋禁言10分钟", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_ban)
+            await plugin.ban_qq_member(ev_ban, target_name="小捣蛋", duration_seconds=600, group_id="大本营群")
+            self.assertEqual(ev_ban.get_extra(ADMIN_RESULT_KEY), ("ban", "success"))
+            bot.call_action.assert_any_await(action="set_group_ban", group_id=int(remote_gid), user_id=int(TARGET), duration=600)
+
+            ev_card = make_private_event("小助手把大本营群小捣蛋改名测试员", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_card)
+            await plugin.set_qq_group_card(ev_card, target_name="小捣蛋", card="测试员", group_id="大本营群")
+            self.assertEqual(ev_card.get_extra(ADMIN_RESULT_KEY), ("set_card", "success"))
+            bot.call_action.assert_any_await(action="set_group_card", group_id=int(remote_gid), user_id=int(TARGET), card="测试员")
+
+            ev_sn = make_private_event("小助手在大本营群发公告", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_sn)
+            await plugin.send_qq_group_notice(ev_sn, content="远程测试公告", group_id="大本营群")
+            self.assertEqual(ev_sn.get_extra(ADMIN_RESULT_KEY), ("send_notice", "success"))
+            bot.call_action.assert_any_await(action="_send_group_notice", group_id=int(remote_gid), content="远程测试公告")
+
+            ev_wb = make_private_event("小助手大本营群开全员禁言", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_wb)
+            await plugin.set_qq_group_whole_ban(ev_wb, enable=True, group_id="大本营群")
+            self.assertEqual(ev_wb.get_extra(ADMIN_RESULT_KEY), ("whole_ban", "success"))
+            bot.call_action.assert_any_await(action="set_group_whole_ban", group_id=int(remote_gid), enable=True)
+
+            ev_rc = make_private_event("小助手撤回大本营群小捣蛋最新一条消息", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_rc)
+            await plugin.recall_qq_message(ev_rc, target_name="小捣蛋", count=1, group_id="大本营群")
+            self.assertEqual(ev_rc.get_extra(ADMIN_RESULT_KEY), ("recall", "success"))
+            bot.call_action.assert_any_await(action="delete_msg", message_id=70003)
+
+            ev_poke = make_private_event("小助手去大本营群戳一下小捣蛋", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_poke)
+            await plugin.poke_qq_member(ev_poke, target_name="小捣蛋", group_id="大本营群")
+            self.assertEqual(ev_poke.get_extra(ADMIN_RESULT_KEY), ("poke", "success"))
+            bot.call_action.assert_any_await(action="group_poke", group_id=int(remote_gid), user_id=int(TARGET))
+
+            ev_kick = make_private_event("小助手把大本营群的小捣蛋踢了", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_kick)
+            await plugin.kick_qq_member(ev_kick, target_name="小捣蛋", group_id="大本营群")
+            self.assertEqual(ev_kick.get_extra(ADMIN_RESULT_KEY), ("kick", "success"))
+            bot.call_action.assert_any_await(action="set_group_kick", group_id=int(remote_gid), user_id=int(TARGET), reject_add_request=False)
+
+            ev_like = make_private_event("小助手给大本营群的小捣蛋点5个赞", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_like)
+            await plugin.like_qq_homepage(ev_like, target_name="小捣蛋", times=5, group_id="大本营群")
+            bot.call_action.assert_any_await(action="send_like", user_id=int(TARGET), times=5)
+
+            # 6. 私聊远程拉取群聊总结 -> 总结直接发到主人私聊窗口（ev_sum.send），绝不发到群里
+            ev_sum = make_private_event("小助手总结下大本营群今天聊了啥", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_sum)
+            await plugin.summarize_qq_group_chat(ev_sum, group_id="大本营群")
+            self.assertEqual(ev_sum.get_extra(ADMIN_RESULT_KEY), ("summary", "success"))
+            self.assertGreaterEqual(ev_sum.send.await_count, 2)  # 日报正文 + 点评
+
+            # 7. 私聊远程看群头像并要求发原图 -> 发到主人私聊，绝不发到目标群里
+            bot.call_action.reset_mock()
+            fake_jpg = _make_sample_jpeg()
+            with patch(
+                "astrbot_plugin_qq_group_fun.group_admin.fetch_qq_avatar_image",
+                AsyncMock(return_value=(fake_jpg, "image/jpeg", f"https://p.qlogo.cn/gh/{remote_gid}/{remote_gid}/640")),
+            ):
+                ev_av = make_private_event("小助手把大本营群的群头像发我看看", sender=OWNER, bot=bot)
+                await plugin.gate_private_chat(ev_av)
+                res_av = await plugin.get_qq_avatar(ev_av, target_type="group", group_id="大本营群", send_to_chat=True)
+                self.assertTrue(hasattr(res_av, "content"))
+                self.assertEqual(
+                    [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"], []
+                )
+                priv_av = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+                self.assertEqual(len(priv_av), 1)
+                self.assertEqual(priv_av[0].kwargs["user_id"], int(OWNER))
+
+            # 8. 纵深防御：非主人即使绕过门禁直接调用私聊群管或查群工具，也必须被强制拒绝且 0 操作
+            bot.call_action.reset_mock()
+            ev_bad = make_private_event("小助手把大本营群小捣蛋禁言", sender=MEMBER, bot=bot)
+            await plugin.ban_qq_member(ev_bad, target_name="小捣蛋", duration_seconds=600, group_id="大本营群")
+            self.assertEqual(ev_bad.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
+            res_bad_mem = await plugin.query_qq_member(ev_bad, query="小捣蛋", group_id="大本营群")
+            self.assertIn("仅限固定主人", res_bad_mem)
+            self.assertEqual(
+                [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"], []
+            )
+            await plugin.group_admin.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

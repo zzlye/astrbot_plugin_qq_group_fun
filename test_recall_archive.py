@@ -156,26 +156,30 @@ class RecallArchiveUnitTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(res_admin.content), 2)
             self.assertIn("骂人测试内容", res_admin.content[0].text)
             self.assertIn("本人撤回", res_admin.content[0].text)
-            self.assertIn("未将撤回原图发送到群聊", res_admin.content[0].text)
+            self.assertIn("未将撤回原图发出", res_admin.content[0].text)
             self.assertEqual(res_admin.content[1].type, "image")
             self.assertEqual(
                 [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"],
                 [],
             )
 
-            # 5. 固定主人明确要求私聊发原图（send_images='private'）-> 发给主人私聊，不发群里
-            ev_owner_priv = make_group_event([Plain("把撤回的图私聊发我")], sender=OWNER, role="owner", bot=bot)
+            # 5. 固定主人明确要求私聊发（send_images='private'）-> 同时私聊发文字记录和原图，绝不发群里
+            ev_owner_priv = make_group_event([Plain("把撤回的私聊发我")], sender=OWNER, role="owner", bot=bot)
             res_priv = await plugin.query_qq_recalled_messages(ev_owner_priv, send_images="private")
-            self.assertIn("已将这 1 张撤回原图发送到你的私聊", res_priv.content[0].text)
+            self.assertIn("私聊送达状态：成功", res_priv.content[0].text)
+            self.assertIn("1 张撤回原图", res_priv.content[0].text)
             priv_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
-            self.assertEqual(len(priv_calls), 1)
+            self.assertEqual(len(priv_calls), 2)
             self.assertEqual(priv_calls[0].kwargs["user_id"], int(OWNER))
-            self.assertTrue(priv_calls[0].kwargs["message"][0]["data"]["file"].startswith("base64://"))
+            self.assertIsInstance(priv_calls[0].kwargs["message"], str)
+            self.assertIn("骂人测试内容", priv_calls[0].kwargs["message"])
+            self.assertEqual(priv_calls[1].kwargs["user_id"], int(OWNER))
+            self.assertTrue(priv_calls[1].kwargs["message"][0]["data"]["file"].startswith("base64://"))
 
             # 6. 固定主人明确要求发到群里（send_images='group'）-> 发到本群
             ev_owner_grp = make_group_event([Plain("把撤回的图发群里")], sender=OWNER, role="owner", bot=bot)
             res_grp = await plugin.query_qq_recalled_messages(ev_owner_grp, send_images="group")
-            self.assertIn("已将这 1 张撤回原图发送到当前群聊", res_grp.content[0].text)
+            self.assertIn("已将这 1 张撤回原图发送到", res_grp.content[0].text)
             grp_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"]
             self.assertEqual(len(grp_calls), 1)
 

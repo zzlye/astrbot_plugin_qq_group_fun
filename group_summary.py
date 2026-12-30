@@ -64,8 +64,12 @@ def _bounded_int(value, minimum: int, maximum: int, fallback: int) -> int:
 
 
 def has_summary_permission(identity: Identity, mode: str) -> bool:
-    """按配置的权限模式核验谁可以触发群聊总结（严格禁止普通群成员触发）。"""
-    if not identity.verified or identity.scene != "group":
+    """按配置的权限模式核验谁可以触发群聊总结（严格禁止普通群成员触发；私聊仅限固定主人）。"""
+    if not identity.verified:
+        return False
+    if identity.scene == "private":
+        return identity.is_owner
+    if identity.scene != "group":
         return False
     m = str(mode or "admin").strip().lower()
     if m == "owner_only":

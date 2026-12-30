@@ -24,6 +24,7 @@ from .group_admin import (
     GET_NOTICE_TOOL,
     KICK_TOOL,
     POKE_TOOL,
+    PRIVATE_OWNER_CONTROL_KEY,
     QUERY_MEMBER_TOOL,
     RECALL_TOOL,
     SEND_NOTICE_TOOL,
@@ -134,6 +135,47 @@ def _restore_stripped_wake_name(event, request, config: dict, context=None) -> b
                 request.prompt = raw_plain
                 return True
     return False
+
+
+def _private_wake_aliases(config, context=None, event=None) -> tuple[str, ...]:
+    """获取私聊必须提及的机器人称呼列表：优先使用插件 bot_aliases，留空时回退 AstrBot 人名唤醒词。"""
+    aliases = list(_bot_aliases(config))
+    if aliases:
+        return tuple(aliases)
+    if context is not None:
+        getter = getattr(context, "get_config", None)
+        if callable(getter):
+            try:
+                umo = getattr(event, "unified_msg_origin", None) if event is not None else None
+                ab_cfg = getter(umo=umo) if umo else getter()
+                if isinstance(ab_cfg, dict):
+                    seen = set()
+                    for wp in normalize_word_list(ab_cfg.get("wake_prefix", [])):
+                        if _is_name_wake_prefix(wp) and wp.casefold() not in seen:
+                            seen.add(wp.casefold())
+                            aliases.append(wp)
+            except Exception:
+                pass
+    return tuple(aliases)
+
+
+def _private_message_has_alias(event, config, context=None) -> bool:
+    """判断私聊消息正文（句首、句中或句尾）是否包含配置的机器人称呼。"""
+    aliases = _private_wake_aliases(config, context, event)
+    if not aliases:
+        return True
+    parts = event.get_messages() if hasattr(event, "get_messages") else []
+    raw_plain = "".join(
+        str(getattr(part, "text", "") or "")
+        for part in parts
+        if isinstance(part, Plain)
+    ).strip()
+    if not raw_plain:
+        raw_plain = str(getattr(event, "message_str", "") or "").strip()
+    if not raw_plain:
+        return False
+    folded = raw_plain.casefold()
+    return any(alias.casefold() in folded for alias in aliases)
 
 
 def _bot_aliases(config) -> tuple[str, ...]:
@@ -488,6 +530,71 @@ class QQGroupFunPlugin(Star):
         self._group_chat_context = None
         self.group_admin = GroupAdminService(context, self.config)
 
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=sys.maxsize)
+    async def gate_private_chat(self, event: AstrMessageEvent):
+        """QQ 私聊门禁与主人遥控唤醒：非主人按开关静默拦截，主人需提及机器人称呼才唤醒并解锁跨群控群。"""
+        if event.get_platform_name() != "aiocqhttp":
+            return
+        owner_qq = normalize_qq(self.config.get("owner_qq", ""))
+        identity = identify(event, owner_qq, recognize_roles=False)
+        if not identity.verified or identity.scene != "private":
+            return
+        if identity.sender_qq == normalize_qq(event.get_self_id()):
+            return
+
+        def _suppress_private():
+            # AstrBot 中 call_llm=True 表示跳过默认 LLM；同时清空唤醒标记并终止事件传播，彻底静默。
+            event.is_wake = False
+            event.is_at_or_wake_command = False
+            if callable(getattr(event, "should_call_llm", None)):
+                event.should_call_llm(True)
+            if callable(getattr(event, "stop_event", None)):
+                event.stop_event()
+
+        # 1. 开启“私聊仅限固定主人”且已配置主人 QQ 时，所有非主人私聊一律静默不响应。
+        if self.config.get("private_owner_only", True) and owner_qq and not identity.is_owner:
+            logger.debug("[Q群趣味插件] 拦截非主人 QQ 私聊：sender=%s", identity.sender_qq)
+            _suppress_private()
+            return
+
+        # 2. 开启“私聊必须叫机器人称呼才触发”时，句首或句中均未提及称呼则静默拦截。
+        require_alias = bool(self.config.get("private_require_alias", True))
+        alias_hit = _private_message_has_alias(
+            event, self.config, getattr(self, "context", None)
+        )
+        if require_alias and not alias_hit:
+            logger.debug(
+                "[Q群趣味插件] 私聊未提及机器人称呼，已静默忽略：sender=%s",
+                identity.sender_qq,
+            )
+            _suppress_private()
+            return
+
+        # 3. 固定主人且通过称呼校验：标记私聊遥控权限并唤醒默认 LLM（兼容句中带称呼不被前缀切掉的场景）。
+        parts = event.get_messages() if hasattr(event, "get_messages") else []
+        raw_plain = "".join(
+            str(getattr(part, "text", "") or "")
+            for part in parts
+            if isinstance(part, Plain)
+        ).strip()
+        if identity.is_owner and self.config.get("private_control_enabled", True):
+            event.set_extra(PRIVATE_OWNER_CONTROL_KEY, True)
+            if not raw_plain.startswith("/"):
+                event.is_wake = True
+                event.is_at_or_wake_command = True
+                if callable(getattr(event, "should_call_llm", None)):
+                    event.should_call_llm(False)
+            logger.info(
+                "[Q群趣味插件] 主人私聊唤醒成功：sender=%s alias_hit=%s",
+                identity.sender_qq,
+                alias_hit,
+            )
+        elif alias_hit and not raw_plain.startswith("/"):
+            event.is_wake = True
+            event.is_at_or_wake_command = True
+            if callable(getattr(event, "should_call_llm", None)):
+                event.should_call_llm(False)
+
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=sys.maxsize - 1)
     async def monitor_group_admin_events(self, event: AstrMessageEvent):
         """统一监听群聊事件：处理入群审核、退群通知，并缓存近期消息以触发定时广告巡检。"""
@@ -724,8 +831,9 @@ class QQGroupFunPlugin(Star):
         target_qq: str = "self",
         times: int = 0,
         target_name: str = "",
+        group_id: str = "",
     ) -> tuple[str, str]:
-        """统一执行一次点赞核验与 QQ 接口提交（支持自赞、@/引用及按昵称/上下文自动找人）。"""
+        """统一执行一次点赞核验与 QQ 接口提交（支持群聊及固定主人私聊远程指定群或 QQ 号点赞）。"""
         # 同一条消息只处理一次点赞请求，确保绝不会重复调用 QQ 点赞接口。
         event.set_extra(LIKE_ATTEMPT_KEY, True)
 
@@ -741,12 +849,11 @@ class QQGroupFunPlugin(Star):
                 "主页点赞功能当前已关闭，没有执行点赞。",
                 "主页点赞功能现在关着呢，暂时点不了赞啦。",
             )
-        if (event.get_platform_name() != "aiocqhttp"
-                or not _group_allowed(event, self.config)):
+        if event.get_platform_name() != "aiocqhttp":
             return _record(
                 "group_denied",
-                "当前 QQ 群没有开放主页点赞，没有执行点赞。",
-                "这个群目前没开主页点赞功能呢。",
+                "当前不是 QQ 平台，没有执行点赞。",
+                "目前只在 QQ 上支持主页点赞功能呢。",
             )
 
         identity = identify(
@@ -754,11 +861,32 @@ class QQGroupFunPlugin(Star):
             self.config.get("owner_qq", ""),
             recognize_roles=True,
         )
-        if not identity.verified or identity.scene != "group":
+        current_gid = normalize_qq(event.get_group_id())
+        is_private_owner = bool(
+            not current_gid
+            and identity.verified
+            and identity.scene == "private"
+            and identity.is_owner
+            and self.config.get("private_control_enabled", True)
+        )
+        if current_gid:
+            if not _group_allowed(event, self.config):
+                return _record(
+                    "group_denied",
+                    "当前 QQ 群没有开放主页点赞，没有执行点赞。",
+                    "这个群目前没开主页点赞功能呢。",
+                )
+            if not identity.verified or identity.scene != "group":
+                return _record(
+                    "unverified",
+                    "未能核实当前群消息发送者，没有执行点赞。",
+                    "刚才没能核实这条群消息，先没执行点赞哦。",
+                )
+        elif not is_private_owner:
             return _record(
-                "unverified",
-                "未能核实当前群消息发送者，没有执行点赞。",
-                "刚才没能核实这条群消息，先没执行点赞哦。",
+                "permission_denied",
+                "私聊远程点赞仅限固定主人使用，当前无权执行。",
+                "私聊点赞只有固定主人能用哦。",
             )
 
         parts = event.get_messages()
@@ -770,14 +898,27 @@ class QQGroupFunPlugin(Star):
         target = ""
         target_display = ""
         if raw_target_qq.lower() in {"self", "me", "我", "本人"} and not raw_target_name:
-            target = _resolve_like_target(event, parts, raw_target_qq)
+            target = sender if is_private_owner else _resolve_like_target(event, parts, raw_target_qq)
             target_display = "当前发言者"
+        elif is_private_owner and normalize_qq(raw_target_qq) and not str(group_id or "").strip():
+            # 主人私聊直接提供了明确 QQ 号时，无需必须指定群号即可点赞。
+            target = normalize_qq(raw_target_qq)
+            target_display = self._get_group_admin()._known_names.get(target) or target
         else:
+            lookup_gid = current_gid
+            if is_private_owner:
+                ok_g, resolved_gid, _, _, err_st, err_sum, err_fb = await self._get_group_admin()._resolve_operation_group(
+                    event, identity, group_id, group_whitelist_mode=""
+                )
+                if not ok_g:
+                    return _record(err_st, err_sum, err_fb)
+                lookup_gid = resolved_gid
             resolved = await self._get_group_admin().resolve_target_member(
                 event,
                 requested_qq=raw_target_qq,
                 requested_name=raw_target_name,
                 strict_fuzzy=False,
+                group_id_override=lookup_gid,
             )
             if resolved.status == "ambiguous":
                 cand = "、".join(resolved.candidates)
@@ -903,13 +1044,15 @@ class QQGroupFunPlugin(Star):
         target_qq: str = "self",
         times: int = 0,
         target_name: str = "",
+        group_id: str = "",
     ) -> str | None:
-        """给 QQ 群成员的主页点赞；主人可给其他群友点赞（支持按昵称/群名片或上下文自动找人，无需必须 @），其他人只可给自己点赞。
+        """给 QQ 主页点赞；主人可给其他群友点赞（支持群内免 @ 找人，也支持私聊远程指定群名/群号或 QQ 号点赞），其他人只可给自己点赞。
 
         Args:
             target_qq(string): “self”代表当前真实发言者；给其他人点赞时可传对方 QQ 号，也可直接传对方的群昵称或群名片。
             times(int): 点赞数量；用户未说明时传0并使用插件默认值，插件单次上限可配置，最高50。
             target_name(string): 可选；当用户只提到对方昵称/群名片或结合上下文指代某人且未 @ 时，可填对方群昵称或群名片，由程序自动核对匹配。
+            group_id(string): 可选；固定主人在私聊按昵称给某群成员点赞时可传目标群名关键词或群号，群聊内留空即可。
         """
         if event.get_extra(LIKE_ATTEMPT_KEY, False):
             # 同一条消息绝不重复调用点赞接口；若尚未发出自然回复则补发一次兜底后结束循环。
@@ -923,7 +1066,11 @@ class QQGroupFunPlugin(Star):
             return None
 
         status, summary = await self._perform_like(
-            event, target_qq=target_qq, times=times, target_name=target_name
+            event,
+            target_qq=target_qq,
+            times=times,
+            target_name=target_name,
+            group_id=group_id,
         )
         fallback = (
             event.get_extra(LIKE_FALLBACK_KEY)
@@ -968,19 +1115,22 @@ class QQGroupFunPlugin(Star):
         target_qq: str = "",
         duration_seconds: int = -1,
         target_name: str = "",
+        group_id: str = "",
     ) -> str | None:
-        """禁言或解除禁言 QQ 群成员（强制身份核验：仅主人、本群群主或群管理员可用；无需必须 @，可按上下文和昵称自动找人）。
+        """禁言或解除禁言 QQ 群成员（强制身份核验：群内限主人/群主/管理，私聊远程限固定主人；支持免 @ 按昵称找人与指定群名/群号）。
 
         Args:
             target_qq(string): 目标成员的 QQ 号，或直接填对方群昵称/群名片；若当前消息有 @ 或引用也可留空自动提取。
             duration_seconds(int): 禁言时长（秒），0 表示解除禁言，-1 表示使用默认时长；例如 60=1分钟、600=10分钟、3600=1小时。
             target_name(string): 可选；目标成员的群昵称或群名片（可根据聊天上下文理解后填入，无需用户必须 @）。
+            group_id(string): 可选；固定主人在私聊远程操作时填入目标 QQ 群号或群名关键词（如“技术群”“游戏群”），群聊内留空即可。
         """
         return await self._get_group_admin().execute_ban(
             event,
             target_qq=target_qq,
             duration_seconds=duration_seconds,
             target_name=target_name,
+            group_id=group_id,
         )
 
     @filter.llm_tool(name=RECALL_TOOL)
@@ -990,16 +1140,22 @@ class QQGroupFunPlugin(Star):
         target_qq: str = "",
         count: int = 1,
         target_name: str = "",
+        group_id: str = "",
     ) -> str | None:
-        """撤回 QQ 群里的消息（强制身份核验：仅主人、本群群主或群管理员可用；支持撤回机器人自己刚发的消息，也支持免 @ 按昵称撤回他人消息）。
+        """撤回 QQ 群里的消息（强制身份核验：群内限主人/群主/管理，私聊远程限固定主人；支持撤回机器人自己或他人近期消息）。
 
         Args:
-            target_qq(string): 要撤回消息的成员 QQ 号或昵称/群名片；撤回机器人自己发的消息请传 “bot”；若用户直接引用了某条消息，可留空直接撤回该引用消息。
+            target_qq(string): 要撤回消息的成员 QQ 号或昵称/群名片；撤回机器人自己发的消息请传 “bot”；若群内直接引用了某条消息，可留空直接撤回该引用消息。
             count(int): 撤回数量（1到10），未说明时传1（例如机器人连发了图和文字想一起撤可传2）。
             target_name(string): 可选；要撤回消息的成员群昵称或群名片，撤回机器人自己也可传 “bot”（可根据近期聊天上下文理解后填入）。
+            group_id(string): 可选；固定主人在私聊远程撤回时填入目标 QQ 群号或群名关键词，群聊内留空即可。
         """
         return await self._get_group_admin().execute_recall(
-            event, target_qq=target_qq, count=count, target_name=target_name
+            event,
+            target_qq=target_qq,
+            count=count,
+            target_name=target_name,
+            group_id=group_id,
         )
 
     @filter.llm_tool(name=KICK_TOOL)
@@ -1009,19 +1165,22 @@ class QQGroupFunPlugin(Star):
         target_qq: str = "",
         reject_add_request: bool = False,
         target_name: str = "",
+        group_id: str = "",
     ) -> str | None:
-        """将指定成员移出当前 QQ 群（高危操作，强制身份核验：仅固定主人可用；支持按上下文和昵称精准唯一找人）。
+        """将指定成员移出 QQ 群（高危操作，强制身份核验：仅固定主人可用；支持群内与私聊远程指定群名/群号精准唯一找人）。
 
         Args:
             target_qq(string): 目标成员的 QQ 号或昵称/群名片；若当前消息有 @ 或引用也可留空自动提取。
             reject_add_request(boolean): 是否拒绝对方再次申请加群，默认 false。
             target_name(string): 可选；目标成员的群昵称或群名片（仅在群内唯一明确匹配时才会执行踢人）。
+            group_id(string): 可选；固定主人在私聊远程踢人时填入目标 QQ 群号或群名关键词，群聊内留空即可。
         """
         return await self._get_group_admin().execute_kick(
             event,
             target_qq=target_qq,
             reject_add_request=reject_add_request,
             target_name=target_name,
+            group_id=group_id,
         )
 
     @filter.llm_tool(name=SET_CARD_TOOL)
@@ -1031,16 +1190,22 @@ class QQGroupFunPlugin(Star):
         target_qq: str = "",
         card: str = "",
         target_name: str = "",
+        group_id: str = "",
     ) -> str | None:
-        """修改 QQ 群成员的群昵称（群名片）（强制身份核验：仅主人、本群群主或群管理员可用；支持免艾特按名字找人）。
+        """修改 QQ 群成员的群昵称（群名片）（群内限主人/群主/管理，私聊远程限固定主人；支持免艾特按名字找人与跨群指定群名/群号）。
 
         Args:
             target_qq(string): 目标成员的 QQ 号或群昵称/群名片；改自己可传 “self”，若当前消息有 @ 或引用也可留空自动提取。
             card(string): 要设置的新群昵称（群名片）；传空字符串表示清空群昵称、恢复默认 QQ 昵称。
             target_name(string): 可选；目标成员当前的群昵称或 QQ 昵称（可结合上下文理解，无需必须 @）。
+            group_id(string): 可选；固定主人在私聊远程改群名片时填入目标 QQ 群号或群名关键词，群聊内留空即可。
         """
         return await self._get_group_admin().execute_set_card(
-            event, target_qq=target_qq, card=card, target_name=target_name
+            event,
+            target_qq=target_qq,
+            card=card,
+            target_name=target_name,
+            group_id=group_id,
         )
 
     @filter.llm_tool(name=QUERY_MEMBER_TOOL)
@@ -1050,16 +1215,18 @@ class QQGroupFunPlugin(Star):
         query: str = "",
         full_list: bool = False,
         page: int = 1,
+        group_id: str = "",
     ) -> str:
-        """只读搜索当前 QQ 群成员在群状态与群身份；支持模糊匹配、本地筛查广告昵称，以及固定主人明确要求时分页查看完整全群成员列表。
+        """只读搜索 QQ 群成员在群状态与群身份；支持模糊匹配、本地筛查广告昵称、固定主人分页看全群名单，及主人私聊按群名/群号跨群查询。
 
         Args:
             query(string): 要找的人或筛查类型：支持“主人”“群主”“管理员”、成员昵称/群名片（支持模糊容错）、QQ 号，或传“广告昵称”本地筛查全群疑似带广告/推广特征的普通成员；留空返回群成员概览。
             full_list(boolean): 仅当固定主人明确要求查看“整个群成员列表/全部成员名单”时传 true，默认 false；平时找人或筛查广告绝不要设为 true。
             page(int): 查看完整群成员列表时的页码（每页最多500人，默认1）。
+            group_id(string): 可选；固定主人在私聊查询时填入目标 QQ 群号或群名关键词（如“技术群”“游戏群”），群聊内留空即可。
         """
         return await self._get_group_admin().execute_query_member(
-            event, query=query, full_list=full_list, page=page
+            event, query=query, full_list=full_list, page=page, group_id=group_id
         )
 
     @filter.llm_tool(name=GET_NOTICE_TOOL)
@@ -1067,14 +1234,16 @@ class QQGroupFunPlugin(Star):
         self,
         event: AstrMessageEvent,
         limit: int = 3,
+        group_id: str = "",
     ) -> str:
-        """只读查看当前 QQ 群的群公告列表（按发布时间从新到旧排序，不额外调模型，不单独发消息）。
+        """只读查看 QQ 群的群公告列表（按发布时间从新到旧排序，支持固定主人私聊按群名/群号跨群查看）。
 
         Args:
             limit(int): 要查看的最新群公告条数（1到10），默认3。
+            group_id(string): 可选；固定主人在私聊查看时填入目标 QQ 群号或群名关键词，群聊内留空即可。
         """
         return await self._get_group_admin().execute_get_group_notice(
-            event, limit=limit
+            event, limit=limit, group_id=group_id
         )
 
     @filter.llm_tool(name=SEND_NOTICE_TOOL)
@@ -1083,15 +1252,17 @@ class QQGroupFunPlugin(Star):
         event: AstrMessageEvent,
         content: str = "",
         pinned: bool = False,
+        group_id: str = "",
     ) -> str | None:
-        """在当前 QQ 群发布新群公告（强制身份核验：仅主人、本群群主或群管理员可用；发布后自然回复）。
+        """在 QQ 群发布新群公告（强制身份核验：群内限主人/群主/管理，私聊远程限固定主人；发布后自然回复）。
 
         Args:
             content(string): 要发布的群公告正文内容（不能为空）。
             pinned(boolean): 是否置顶该群公告，默认 false。
+            group_id(string): 可选；固定主人在私聊远程发公告时填入目标 QQ 群号或群名关键词，群聊内留空即可。
         """
         return await self._get_group_admin().execute_send_group_notice(
-            event, content=content, pinned=pinned
+            event, content=content, pinned=pinned, group_id=group_id
         )
 
     @filter.llm_tool(name=SUMMARY_TOOL)
@@ -1101,16 +1272,18 @@ class QQGroupFunPlugin(Star):
         count: int = 0,
         time_range: str = "",
         focus: str = "",
+        group_id: str = "",
     ) -> str | None:
-        """总结当前 QQ 群近期或指定时间段的聊天记录并生成群聊日报（严格身份核验：仅限主人、群主或管理员，禁止普通成员触发）。
+        """总结 QQ 群近期或指定时间段的聊天记录并生成群聊日报（群内限主人/群主/管理，私聊远程限固定主人且日报直接私发给主人）。
 
         Args:
             count(int): 要总结的最近消息条数，用户未指定条数时传0使用默认值（按时间段总结时传0会自动拉满整个时间段）。
             time_range(string): 可选；按时间段总结时填写自然时间表达，例如“今天”“昨天”“昨晚”“今晚”“下午”“上午”“最近2小时”“最近30分钟”“18:00-20:00”等；未指定时间段时留空。
             focus(string): 可选；用户特别想重点了解的关键词或话题（例如“游戏”“更新”），未指定时留空。
+            group_id(string): 可选；固定主人在私聊远程拉取某群日报时填入目标 QQ 群号或群名关键词，群聊内留空即可。
         """
         return await self._get_group_admin().execute_group_summary(
-            event, count=count, time_range=time_range, focus=focus
+            event, count=count, time_range=time_range, focus=focus, group_id=group_id
         )
 
     @filter.llm_tool(name=WHOLE_BAN_TOOL)
@@ -1118,13 +1291,17 @@ class QQGroupFunPlugin(Star):
         self,
         event: AstrMessageEvent,
         enable: bool = True,
+        group_id: str = "",
     ) -> str | None:
-        """开启或解除当前 QQ 群的全员禁言（高权限操作，强制身份核验：仅限固定主人或本群群主）。
+        """开启或解除 QQ 群的全员禁言（高权限操作，群内限固定主人或本群群主，私聊远程限固定主人）。
 
         Args:
             enable(boolean): true 表示开启全员禁言，false 表示解除全员禁言。
+            group_id(string): 可选；固定主人在私聊远程操作时填入目标 QQ 群号或群名关键词，群聊内留空即可。
         """
-        return await self._get_group_admin().execute_whole_ban(event, enable=enable)
+        return await self._get_group_admin().execute_whole_ban(
+            event, enable=enable, group_id=group_id
+        )
 
     @filter.llm_tool(name=POKE_TOOL)
     async def poke_qq_member(
@@ -1132,15 +1309,17 @@ class QQGroupFunPlugin(Star):
         event: AstrMessageEvent,
         target_qq: str = "",
         target_name: str = "",
+        group_id: str = "",
     ) -> str | None:
-        """在当前 QQ 群里主动戳一戳指定成员（支持“戳我”传 self，也支持免 @ 按群昵称/群名片或聊天上下文找人，受防刷屏冷却保护）。
+        """在 QQ 群里主动戳一戳指定成员（支持群内免 @ 找人，也支持固定主人私聊远程指定群去戳指定成员）。
 
         Args:
-            target_qq(string): 要戳的成员 QQ 号，或直接填对方群昵称/群名片；用户说“戳我一下”时传 “self”，若消息已 @ 或引用目标可留空。
+            target_qq(string): 要戳的成员 QQ 号，或直接填对方群昵称/群名片；用户说“戳我一下”时传 “self”，若群内消息已 @ 或引用目标可留空。
             target_name(string): 可选；目标群友的群昵称或 QQ 昵称（可结合上下文理解，无需必须 @）。
+            group_id(string): 可选；固定主人在私聊远程戳某群成员时填入目标 QQ 群号或群名关键词，群聊内留空即可。
         """
         return await self._get_group_admin().execute_poke_member(
-            event, target_qq=target_qq, target_name=target_name
+            event, target_qq=target_qq, target_name=target_name, group_id=group_id
         )
 
     @filter.llm_tool(name=AVATAR_TOOL)
@@ -1152,15 +1331,17 @@ class QQGroupFunPlugin(Star):
         target_name: str = "",
         send_to_chat: bool = False,
         use_as_draw_reference: bool = False,
+        group_id: str = "",
     ):
-        """查看自己、本群成员、机器人自己或当前 QQ 群的高清头像（直接返回头像画面供你查看、回答问题、发原图或衔接画图工具改图，支持免 @ 按昵称/引用定位）。
+        """查看自己、群成员、机器人自己或 QQ 群的高清头像（支持群内查看及固定主人私聊按群名/群号跨群查看）。
 
         Args:
-            target_type(string): 可选目标类型：看发言者自己传 "self"，看机器人自己传 "bot"，看当前群头像传 "group"，看某位群成员传 "member" 或留空。
+            target_type(string): 可选目标类型：看发言者自己传 "self"，看机器人自己传 "bot"，看群头像传 "group"，看某位群成员传 "member" 或留空。
             target_qq(string): 目标成员的 QQ 号，或填 "self"/"bot"/"group" 或对方群昵称；若当前消息已 @ 或引用目标可留空自动提取。
             target_name(string): 可选；目标群友的群昵称、QQ 昵称或身份（如“群主”“主人”），可结合聊天上下文免 @ 填入。
             send_to_chat(boolean): 仅当用户明确要求“把头像发出来/我要看原图”时设为 true，默认 false（不主动发图刷屏）。
             use_as_draw_reference(boolean): 仅当用户要求基于这个头像改图、P图、加元素、换风格或二创时设为 true，方便后续画图工具直接以此头像作为底图；单纯看头像或问问题时保持 false。
+            group_id(string): 可选；固定主人在私聊查看某个群的群头像或该群成员头像时填入群号或群名关键词，群聊内留空即可。
         """
         return await self._get_group_admin().execute_get_avatar(
             event,
@@ -1169,6 +1350,7 @@ class QQGroupFunPlugin(Star):
             target_name=target_name,
             send_to_chat=send_to_chat,
             use_as_draw_reference=use_as_draw_reference,
+            group_id=group_id,
         )
 
     @filter.llm_tool(name=RECALL_QUERY_TOOL)
@@ -1181,14 +1363,14 @@ class QQGroupFunPlugin(Star):
         send_images: str = "none",
         group_id: str = "",
     ):
-        """查询当前 QQ 群近期被撤回的文字与留存图片（强制身份核验：仅限固定主人、本群群主或群管理员；默认只看图不发回群里，按需发送原图）。
+        """查询 QQ 群近期被撤回的文字与留存图片（群内限主人/群主/管理，私聊限固定主人且支持填群名关键词或群号；群内传 send_images='private' 会真正把撤回文字和图片一起私聊发给查询者）。
 
         Args:
-            target_name(string): 可选；要查哪位群友撤回的消息，直接填对方群昵称或 QQ 昵称（支持免 @），留空查本群最新撤回。
-            target_qq(string): 可选；要查哪位群友的 QQ 号，留空则自动按 @/引用/昵称或查全群最新撤回。
+            target_name(string): 可选；要查哪位群友撤回的消息，直接填对方群昵称或 QQ 昵称（支持免 @），留空查目标群最新撤回。
+            target_qq(string): 可选；要查哪位群友的 QQ 号，留空则自动按 @/引用/昵称或查目标群最新撤回。
             limit(int): 查询最新撤回条数（1到10），默认5。
-            send_images(string): 是否把撤回原图发出来：默认 "none"（你先看图并用文字说明，不往群里二次扩散）；仅当有权查询者明确要求发到群里时传 "group"，明确要求私聊发他时传 "private"。
-            group_id(string): 可选；固定主人在私聊查询时可指定要查看的 QQ 群号，群聊内留空即可。
+            send_images(string): 默认 "none"（返回撤回文字与图片供你直接查看并用文字转述）；群内明确要求“私聊发我”时传 "private"（程序会通过 QQ 私聊发送撤回文字记录与原图）；私聊里明确要求发撤回原图也传 "private"；明确要求发回群里才传 "group"。
+            group_id(string): 可选；固定主人在私聊查询（或群内跨群查询）时可填 QQ 群号或群名关键词（如“技术群”“游戏群”），当前群聊查询留空即可。
         """
         return await self._get_group_admin().execute_query_recalled_messages(
             event,
@@ -1249,9 +1431,8 @@ class QQGroupFunPlugin(Star):
 
     @filter.on_llm_response(priority=15000)
     async def prevent_unverified_like_claims(self, event, response):
-        """在发送前删掉没有 QQ 点赞接口结果支撑的状态话术。"""
-        if (response is None or event.get_platform_name() != "aiocqhttp"
-                or not event.get_group_id()):
+        """在发送前删掉没有 QQ 点赞接口结果支撑的状态话术（覆盖群聊与私聊）。"""
+        if response is None or event.get_platform_name() != "aiocqhttp":
             return
         text = getattr(response, "completion_text", "") or ""
         cleaned, changed = _remove_unverified_like_claims(
@@ -1264,8 +1445,7 @@ class QQGroupFunPlugin(Star):
     @filter.on_decorating_result(priority=15000)
     async def prevent_unverified_like_claims_in_final_result(self, event):
         """最终发送前再核对一次，避免后续插件重新写入虚构点赞结果。"""
-        if (event.get_platform_name() != "aiocqhttp"
-                or not event.get_group_id()):
+        if event.get_platform_name() != "aiocqhttp":
             return
         result = event.get_result()
         if result is None or not result.is_llm_result():
@@ -1348,21 +1528,43 @@ class QQGroupFunPlugin(Star):
             return
         is_qq = event.get_platform_name() == "aiocqhttp"
         gid = normalize_qq(event.get_group_id())
+        is_private = is_qq and not gid
+        owner_qq = self.config.get("owner_qq", "")
+        priv_identity = (
+            identify(event, owner_qq, recognize_roles=False) if is_private else None
+        )
+        is_private_owner_remote = bool(
+            is_private
+            and self.config.get("private_control_enabled", True)
+            and priv_identity is not None
+            and priv_identity.verified
+            and priv_identity.scene == "private"
+            and priv_identity.is_owner
+            and (
+                not self.config.get("private_require_alias", True)
+                or event.get_extra(PRIVATE_OWNER_CONTROL_KEY, False)
+                or _private_message_has_alias(
+                    event, self.config, getattr(self, "context", None)
+                )
+            )
+        )
 
         like_available = (
             self.config.get("homepage_like_enabled", True)
             and is_qq
-            and _group_allowed(event, self.config)
+            and (
+                (_group_allowed(event, self.config) if gid else is_private_owner_remote)
+            )
             and not event.get_extra(LIKE_ATTEMPT_KEY, False)
         )
         admin_available = (
             self.config.get("group_admin_enabled", True)
             and is_qq
-            and admin_group_allowed(gid, self.config)
+            and (admin_group_allowed(gid, self.config) if gid else is_private_owner_remote)
         )
         # 即使当前群未加入群管白名单，也对固定主人/本群群主/管理员保留撤回工具，允许要求机器人撤回自己刚发的消息。
         sender_id_probe = (
-            identify(event, self.config.get("owner_qq", ""), recognize_roles=True)
+            identify(event, owner_qq, recognize_roles=True)
             if (not admin_available and is_qq and gid)
             else None
         )
@@ -1376,28 +1578,35 @@ class QQGroupFunPlugin(Star):
         )
         query_available = (
             is_qq
-            and bool(gid)
             and (
-                self.config.get("recognize_identity_enabled", True)
-                or admin_available
-                or like_available
+                (
+                    bool(gid)
+                    and (
+                        self.config.get("recognize_identity_enabled", True)
+                        or admin_available
+                        or like_available
+                    )
+                )
+                or is_private_owner_remote
             )
         )
         notice_read_available = (
             bool(self.config.get("group_notice_enabled", True))
             and is_qq
-            and bool(gid)
+            and (bool(gid) or is_private_owner_remote)
         )
         summary_available = (
             bool(self.config.get("summary_enabled", True))
             and is_qq
-            and bool(gid)
-            and summary_group_allowed(gid, self.config)
+            and (
+                (bool(gid) and summary_group_allowed(gid, self.config))
+                or is_private_owner_remote
+            )
         )
         poke_available = (
             bool(self.config.get("poke_interaction_enabled", True))
             and is_qq
-            and _group_allowed(event, self.config)
+            and (_group_allowed(event, self.config) if gid else is_private_owner_remote)
         )
         avatar_available = (
             bool(self.config.get("avatar_view_enabled", True))
@@ -1410,7 +1619,10 @@ class QQGroupFunPlugin(Star):
             and (
                 recall_archive_group_allowed(gid, self.config)
                 if gid
-                else bool(normalize_qq_list(self.config.get("recall_archive_group_whitelist", [])))
+                else (
+                    is_private_owner_remote
+                    and bool(normalize_qq_list(self.config.get("recall_archive_group_whitelist", [])))
+                )
             )
         )
         music_available = (
@@ -1511,10 +1723,11 @@ class QQGroupFunPlugin(Star):
             rq_marker = "_qqfun_recall_query_hint_added"
             if not getattr(request, rq_marker, False):
                 request.system_prompt = (request.system_prompt or "") + (
-                    "\nQQ 查撤回记录规则：当群里有人询问“刚才撤回了什么”“某某撤回了什么图/消息”“把刚才撤回的图发出来/私聊发我”时，"
-                    "调用 query_qq_recalled_messages（程序会严格核验身份，仅固定主人、本群群主和群管理员可查，普通成员会被自动拒绝）。"
-                    "默认 send_images='none'：你会直接看到撤回的文字和图片画面，只需用平时口吻如实转述文字和图里画了什么，不要擅自把撤回图发回群里；"
-                    "只有有权查询者明确要求“把撤回的图发出来/发群里”才传 send_images='group'，明确要求“私聊发我”才传 send_images='private'。"
+                    "\nQQ 查撤回记录规则：当询问“刚才撤回了什么”“某某撤回了什么图/消息”“把刚才撤回的发我/私聊我”时，"
+                    "调用 query_qq_recalled_messages（程序会严格核验身份，群内限主人/群主/管理，私聊限固定主人）。"
+                    "默认 send_images='none'：你会直接看到撤回文字和图片画面，按要求如实转述即可；"
+                    "群内有权查询者说“私聊发我/私聊我”时传 send_images='private'（程序会把撤回文字和图片一起真正发到对方私聊，严禁在工具提示失败时假称已发）；"
+                    "私聊里主人说“把撤回原图发我下”时传 send_images='private'，说“发回群里”才传 send_images='group'。"
                 )
                 setattr(request, rq_marker, True)
 
@@ -1586,8 +1799,32 @@ class QQGroupFunPlugin(Star):
                     extra_parts.append(part)
                     request._qqfun_recent_speakers_part = part
 
+        # 固定主人私聊远程遥控模式：注入精简遥控规则 + 机器人已加群目录（放入 extra_user_content_parts 保护提示词缓存）。
+        if is_private_owner_remote:
+            pr_marker = "_qqfun_private_remote_hint_added"
+            if not getattr(request, pr_marker, False):
+                request.system_prompt = (request.system_prompt or "") + (
+                    "\nQQ 主人私聊远程遥控规则：当前为固定主人私聊会话，你可以跨群调用所有已启用的查询与群管工具"
+                    "（查撤回记录、查成员/全群名单、查群公告、生成群聊日报并直接私发给主人、看群头像或群友头像，以及远程禁言/解禁、撤回、踢人、改群昵称、发群公告、全员禁言、点赞、戳一戳）。"
+                    "调用任何群工具时，请把主人提到的群号或群名关键词填入 group_id 参数（参考下方已加群列表，尽量直接填准确群号；查撤回仍仅限标有[已开撤回留存]的群）。"
+                )
+                setattr(request, pr_marker, True)
+            extra_parts = getattr(request, "extra_user_content_parts", None)
+            if isinstance(extra_parts, list):
+                prev_groups_part = getattr(request, "_qqfun_bot_groups_part", None)
+                if prev_groups_part is not None and prev_groups_part in extra_parts:
+                    extra_parts.remove(prev_groups_part)
+                request._qqfun_bot_groups_part = None
+                groups_hint = await self._get_group_admin().format_bot_groups_hint(
+                    getattr(event, "bot", None)
+                )
+                if groups_hint:
+                    gpart = TextPart(text=groups_hint)
+                    extra_parts.append(gpart)
+                    request._qqfun_bot_groups_part = gpart
+
         # 若开启了“自动附带最新 1 条群公告摘要”，按 5 分钟缓存追加到 extra_user_content_parts（不污染系统提示缓存）。
-        if notice_read_available and self.config.get("group_notice_auto_inject", False):
+        if notice_read_available and gid and self.config.get("group_notice_auto_inject", False):
             extra_parts = getattr(request, "extra_user_content_parts", None)
             if isinstance(extra_parts, list):
                 prev_notice_part = getattr(request, "_qqfun_latest_notice_part", None)
