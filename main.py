@@ -26,6 +26,7 @@ from .group_admin import (
     POKE_TOOL,
     PRIVATE_OWNER_CONTROL_KEY,
     QUERY_MEMBER_TOOL,
+    READ_GROUP_MSGS_TOOL,
     RECALL_TOOL,
     SEND_GROUP_MSG_TOOL,
     SEND_NOTICE_TOOL,
@@ -1332,15 +1333,17 @@ class QQGroupFunPlugin(Star):
         at_target_qq: str = "",
         at_target_name: str = "",
         also_poke: bool = False,
+        reply_message_id: str = "",
     ) -> str | None:
-        """替固定主人向指定 QQ 群发送一条消息并可选真正 @ 某位群成员（强制身份核验：仅固定主人可用；支持按群名关键词定位群、按昵称免 QQ 号自动 @ 成员、支持附带 [QQ表情:名称]）。
+        """替固定主人向指定 QQ 群发送一条消息，支持引用回复具体某条消息与真正 @ 某位群成员（仅固定主人可用；私聊里回复群友前应先调用 read_qq_group_messages 看清群内最新上下文）。
 
         Args:
             group_id(string): 目标 QQ 群号或群名关键词（例如“游戏群”“技术群”）；在私聊中必须填写目标群。
-            message(string): 要发送到目标群里的消息正文（按当前自然人设口吻写好要说的话，可自然附带 QQ 表情标签）。
+            message(string): 要发送到目标群里的消息正文（结合群内最新上下文按当前自然人设口吻写好针对性回复，可自然附带 QQ 表情标签）。
             at_target_qq(string): 可选；要在群里真正 @ 的成员 QQ 号或群昵称，不需要艾特人时留空（严禁填 all）。
             at_target_name(string): 可选；要在群里真正 @ 的成员群昵称或 QQ 昵称，由程序自动定位该群成员生成真实 @。
             also_poke(boolean): 可选；如果主人同时要求戳一下对方再说话则传 true，默认 false。
+            reply_message_id(string): 可选；如果要引用回复目标群里的具体某条消息，填入 read_qq_group_messages 返回的对应 msg_id。
         """
         return await self._get_group_admin().execute_send_group_message(
             event,
@@ -1349,6 +1352,29 @@ class QQGroupFunPlugin(Star):
             at_target_qq=at_target_qq,
             at_target_name=at_target_name,
             also_poke=also_poke,
+            reply_message_id=reply_message_id,
+        )
+
+    @filter.llm_tool(name=READ_GROUP_MSGS_TOOL)
+    async def read_qq_group_messages(
+        self,
+        event: AstrMessageEvent,
+        group_id: str = "",
+        count: int = 0,
+        include_images: bool = True,
+    ):
+        """只读查看目标 QQ 群最近的原始聊天上下文（默认沿用 AstrBot 的群聊上下文条数配置；含机器人自己发的话、群友最新回复、msg_id 及最新 1~2 张图片画面；仅固定主人可用，不发日报图不中断回复流程）。
+
+        Args:
+            group_id(string): 目标 QQ 群号或群名关键词（如“游戏群”“技术群”）；在私聊中必填，群聊内留空查当前群。
+            count(int): 读取最近多少条群聊消息；传 0 自动沿用 AstrBot 配置的群聊上下文条数。
+            include_images(boolean): 是否一并查看最近消息中最新的 1~2 张图片画面，默认 true。
+        """
+        return await self._get_group_admin().execute_read_group_messages(
+            event,
+            group_id=group_id,
+            count=count,
+            include_images=include_images,
         )
 
     @filter.llm_tool(name=AVATAR_TOOL)
@@ -1697,6 +1723,8 @@ class QQGroupFunPlugin(Star):
             to_remove.append(POKE_TOOL)
         if tools.get_tool(SEND_GROUP_MSG_TOOL) and not send_group_msg_available:
             to_remove.append(SEND_GROUP_MSG_TOOL)
+        if tools.get_tool(READ_GROUP_MSGS_TOOL) and not send_group_msg_available:
+            to_remove.append(READ_GROUP_MSGS_TOOL)
         if tools.get_tool(AVATAR_TOOL) and not avatar_available:
             to_remove.append(AVATAR_TOOL)
         if tools.get_tool(RECALL_QUERY_TOOL) and not recall_query_available:
@@ -1848,13 +1876,19 @@ class QQGroupFunPlugin(Star):
                     extra_parts.append(part)
                     request._qqfun_recent_speakers_part = part
 
-        if send_group_msg_available and request.func_tool.get_tool(SEND_GROUP_MSG_TOOL):
+        if send_group_msg_available and (
+            request.func_tool.get_tool(SEND_GROUP_MSG_TOOL)
+            or request.func_tool.get_tool(READ_GROUP_MSGS_TOOL)
+        ):
             sgm_marker = "_qqfun_send_group_msg_hint_added"
             if not getattr(request, sgm_marker, False):
                 request.system_prompt = (request.system_prompt or "") + (
-                    "\nQQ 跨群发消息与艾特传话规则：当固定主人让你去指定 QQ 群发消息、传话或艾特某位群友说话"
-                    "（例如“去游戏群艾特一下某某说……”）时，直接调用 send_qq_group_message"
-                    "（填入 group_id、message 及可选 at_target_name/at_target_qq，即可在目标群发出真实 @ 和消息，不要只用戳一戳代替说话）。"
+                    "\nQQ 跨群看上下文与发消息规则："
+                    "1. 当固定主人让你“看看某群最近在聊啥 / 某某刚才说了什么 / 去群里回复一下他 / 继续接话”时，"
+                    "必须先调用只读工具 read_qq_group_messages 读取目标群最近原始聊天记录（包含对方最新发言、图片画面与 msg_id），"
+                    "严禁拿 summarize_qq_group_chat（群聊日报）来代替查看聊天上下文！"
+                    "2. 看清群内最新上下文后，如需在群里发消息、接话、传话或艾特回复某人，立即调用 send_qq_group_message"
+                    "（填入 group_id、结合最新上下文写出的针对性 message，以及可选 reply_message_id 引用原消息与 at_target_qq/at_target_name 真实艾特对方，不要只用戳一戳代替说话）。"
                 )
                 setattr(request, sgm_marker, True)
 
@@ -1864,7 +1898,8 @@ class QQGroupFunPlugin(Star):
             if not getattr(request, pr_marker, False):
                 request.system_prompt = (request.system_prompt or "") + (
                     "\nQQ 主人私聊远程遥控规则：当前为固定主人私聊会话，你可以跨群调用所有已启用的查询与群管工具"
-                    "（查撤回记录、查成员/全群名单、查群公告、生成群聊日报并直接私发给主人、看群头像或群友头像，以及跨群发消息与艾特传话、远程禁言/解禁、撤回、踢人、改群昵称、发群公告、全员禁言、点赞、戳一戳）。"
+                    "（读取群最新原始聊天记录与最新图片 read_qq_group_messages、跨群发消息与引用艾特回复 send_qq_group_message、查撤回记录、查成员/全群名单、查群公告、生成群聊日报并直接私发给主人、看群头像或群友头像，以及远程禁言/解禁、撤回、踢人、改群昵称、发群公告、全员禁言、点赞、戳一戳）。"
+                    "注意区分：要看群里刚聊了啥或去回复别人时必须先调 read_qq_group_messages，只有主人明确要求“总结/出日报/爬楼总结”时才调 summarize_qq_group_chat。"
                     "调用任何群工具时，请把主人提到的群号或群名关键词填入 group_id 参数（参考下方已加群列表，尽量直接填准确群号；查撤回仍仅限标有[已开撤回留存]的群）。"
                 )
                 setattr(request, pr_marker, True)

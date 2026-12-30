@@ -21,6 +21,7 @@ from .group_admin import (
     POKE_TOOL,
     PRIVATE_OWNER_CONTROL_KEY,
     QUERY_MEMBER_TOOL,
+    READ_GROUP_MSGS_TOOL,
     RECALL_TOOL,
     SEND_GROUP_MSG_TOOL,
 )
@@ -176,6 +177,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             SUMMARY_TOOL,
             POKE_TOOL,
             SEND_GROUP_MSG_TOOL,
+            READ_GROUP_MSGS_TOOL,
             AVATAR_TOOL,
             RECALL_QUERY_TOOL,
             MUSIC_PLAY_TOOL,
@@ -200,7 +202,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
         ev_member = make_private_event("小助手看下游戏群", sender=MEMBER, bot=bot)
         req_member = SimpleNamespace(system_prompt="原人设", func_tool=shared, extra_user_content_parts=[])
         await plugin.prepare_fun_tools(ev_member, req_member)
-        for name in (LIKE_TOOL, *ADMIN_TOOLS, QUERY_MEMBER_TOOL, GET_NOTICE_TOOL, SUMMARY_TOOL, POKE_TOOL, SEND_GROUP_MSG_TOOL, RECALL_QUERY_TOOL):
+        for name in (LIKE_TOOL, *ADMIN_TOOLS, QUERY_MEMBER_TOOL, GET_NOTICE_TOOL, SUMMARY_TOOL, POKE_TOOL, SEND_GROUP_MSG_TOOL, READ_GROUP_MSGS_TOOL, RECALL_QUERY_TOOL):
             self.assertIsNone(req_member.func_tool.get_tool(name), f"非主人私聊不应暴露工具: {name}")
         self.assertEqual(req_member.extra_user_content_parts, [])
 
@@ -403,16 +405,72 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ev_poke.get_extra(ADMIN_RESULT_KEY), ("poke", "success"))
             bot.call_action.assert_any_await(action="group_poke", group_id=int(remote_gid), user_id=int(TARGET))
 
-            # 5.5 私聊跨群发消息并真正 @ 群友（含 QQ 原生表情与可选顺手戳一下），并验证禁止 @全体
+            # 5.5 私聊先只读拉取目标群最新上下文（默认联动 AstrBot group_message_max_cnt + 附带最新图片画面），再引用回复并真正 @ 群友
             bot.call_action.reset_mock()
+            fake_ctx_jpg = _make_sample_jpeg()
+            history_with_img = {
+                "messages": [
+                    {
+                        "message_id": 71001,
+                        "time": 1700000101,
+                        "real_seq": 1,
+                        "sender": {"user_id": int(BOT), "card": "小助手"},
+                        "message": [{"type": "at", "data": {"qq": TARGET}}, {"type": "text", "data": {"text": "来玩游戏嘛"}}],
+                    },
+                    {
+                        "message_id": 71002,
+                        "time": 1700000102,
+                        "real_seq": 2,
+                        "sender": {"user_id": int(TARGET), "card": "小捣蛋"},
+                        "message": [{"type": "text", "data": {"text": "这绝对是真人发的"}}],
+                    },
+                    {
+                        "message_id": 71003,
+                        "time": 1700000103,
+                        "real_seq": 3,
+                        "sender": {"user_id": int(TARGET), "card": "小捣蛋"},
+                        "message": [{"type": "image", "data": {"url": "https://example.invalid/reaction.jpg"}}],
+                    },
+                ]
+            }
+            orig_fake_action = bot.call_action.side_effect
+
+            async def fake_action_with_img(action, **kw):
+                if action == "get_group_msg_history" and int(kw.get("group_id", 0)) == int(recall_gid):
+                    return history_with_img
+                return await orig_fake_action(action, **kw)
+
+            bot.call_action = AsyncMock(side_effect=fake_action_with_img)
+            # 模拟 AstrBot 配置文件为该群配置了 group_message_max_cnt=2
+            ctx.get_config = lambda umo=None: {"provider_ltm_settings": {"group_message_max_cnt": 2}}
+            ev_read = make_private_event("小助手你回复一下游戏群里他刚说的话", sender=OWNER, bot=bot)
+            await plugin.gate_private_chat(ev_read)
+            with patch(
+                "astrbot_plugin_qq_group_fun.group_admin.fetch_qq_avatar_image",
+                AsyncMock(return_value=(fake_ctx_jpg, "image/jpeg", "https://example.invalid/reaction.jpg")),
+            ):
+                res_ctx = await plugin.read_qq_group_messages(ev_read, group_id="游戏群")
+            self.assertTrue(hasattr(res_ctx, "content"))
+            self.assertEqual(len(res_ctx.content), 2)
+            # 受 AstrBot group_message_max_cnt=2 控制，只返回最新 2 条（71002 与 71003），不返回旧的 71001
+            self.assertIn("这绝对是真人发的", res_ctx.content[0].text)
+            self.assertIn("msg_id=71002", res_ctx.content[0].text)
+            self.assertIn("[附带图片: 图1]", res_ctx.content[0].text)
+            self.assertNotIn("msg_id=71001", res_ctx.content[0].text)
+            self.assertEqual(res_ctx.content[1].type, "image")
+            # 恢复完整默认历史，并验证带着 reply_message_id 引用回复 + 真 @ + QQ 表情 + 顺手戳一下
+            ctx.get_config = lambda umo=None: {"provider_ltm_settings": {"group_message_max_cnt": 20}}
+            bot.call_action = AsyncMock(side_effect=orig_fake_action)
+
             ev_say = make_private_event("小助手去游戏群艾特一下小捣蛋，求求和主人一起玩游戏", sender=OWNER, bot=bot)
             await plugin.gate_private_chat(ev_say)
             await plugin.send_qq_group_message(
                 ev_say,
                 group_id="游戏群",
-                message="求求和主人一起玩游戏呀[QQ表情:可爱]",
+                message="才不是真人啦，真是小助手本人替主人约你玩游戏[QQ表情:可爱]",
                 at_target_name="小捣蛋",
                 also_poke=True,
+                reply_message_id="71002",
             )
             self.assertEqual(ev_say.get_extra(ADMIN_RESULT_KEY), ("send_group_msg", "success"))
             bot.call_action.assert_any_await(action="group_poke", group_id=int(recall_gid), user_id=int(TARGET))
@@ -420,9 +478,10 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(say_calls), 1)
             self.assertEqual(say_calls[0].kwargs["group_id"], int(recall_gid))
             sent_segs = say_calls[0].kwargs["message"]
-            self.assertEqual(sent_segs[0], {"type": "at", "data": {"qq": TARGET}})
+            self.assertEqual(sent_segs[0], {"type": "reply", "data": {"id": "71002"}})
+            self.assertEqual(sent_segs[1], {"type": "at", "data": {"qq": TARGET}})
             self.assertIn({"type": "face", "data": {"id": 21}}, sent_segs)
-            self.assertTrue(any(s.get("type") == "text" and "求求和主人一起玩游戏呀" in s.get("data", {}).get("text", "") for s in sent_segs))
+            self.assertTrue(any(s.get("type") == "text" and "才不是真人啦" in s.get("data", {}).get("text", "") for s in sent_segs))
 
             # 禁止借跨群发消息艾特全体成员
             ev_at_all = make_private_event("小助手去游戏群艾特全体", sender=OWNER, bot=bot)
@@ -473,6 +532,8 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ev_bad.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
             await plugin.send_qq_group_message(ev_bad, group_id="大本营群", message="冒充主人发消息", at_target_name="小捣蛋")
             self.assertEqual(ev_bad.get_extra(ADMIN_RESULT_KEY), ("send_group_msg", "permission_denied"))
+            res_bad_read = await plugin.read_qq_group_messages(ev_bad, group_id="大本营群")
+            self.assertIn("仅限固定主人", res_bad_read)
             res_bad_mem = await plugin.query_qq_member(ev_bad, query="小捣蛋", group_id="大本营群")
             self.assertIn("仅限固定主人", res_bad_mem)
             self.assertEqual(
