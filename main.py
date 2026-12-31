@@ -590,6 +590,10 @@ class QQGroupFunPlugin(Star):
                 logger.debug("[Q群趣味插件] 记录非主人私信失败：%s", type(error).__name__)
             return
 
+        # 固定主人私聊发的图片提前做 5 分钟缓存（哪怕单独发图未叫称呼，下一句“把刚才那张图发到某群”也能无缝接上）。
+        if identity.is_owner:
+            self._get_group_admin().remember_sender_images(event, identity.sender_qq)
+
         # 2. 开启“私聊必须叫机器人称呼才触发”时，句首或句中均未提及称呼则静默拦截。
         require_alias = bool(self.config.get("private_require_alias", True))
         alias_hit = _private_message_has_alias(
@@ -1278,16 +1282,25 @@ class QQGroupFunPlugin(Star):
         content: str = "",
         pinned: bool = False,
         group_id: str = "",
+        include_images: bool = False,
+        image_url: str = "",
     ) -> str:
-        """在 QQ 群发布新群公告（强制身份核验：群内限主人/群主/管理，私聊远程限固定主人；可与 mention_qq_group_all 等工具在同轮组合执行）。
+        """在 QQ 群发布新群公告（强制身份核验：群内限主人/群主/管理，私聊远程限固定主人；支持文字、置顶与附带配图，可与 mention_qq_group_all 等工具在同轮组合执行）。
 
         Args:
             content(string): 要发布的群公告正文内容（不能为空）。
             pinned(boolean): 是否置顶该群公告，默认 false。
             group_id(string): 可选；固定主人在私聊远程发公告时填入目标 QQ 群号或群名关键词，群聊内留空即可。
+            include_images(boolean): 可选；当用户附带或引用了图片并要求把图片一起发成群公告时传 true，默认 false。
+            image_url(string): 可选；若用户提供了公网图片链接可填入，直接发图或引用图时只需传 include_images=true 即可自动读取。
         """
         return await self._get_group_admin().execute_send_group_notice(
-            event, content=content, pinned=pinned, group_id=group_id
+            event,
+            content=content,
+            pinned=pinned,
+            group_id=group_id,
+            include_images=include_images,
+            image_url=image_url,
         )
 
     @filter.llm_tool(name=MENTION_ALL_TOOL)
@@ -1296,15 +1309,23 @@ class QQGroupFunPlugin(Star):
         event: AstrMessageEvent,
         message: str = "",
         group_id: str = "",
+        include_images: bool = False,
+        image_urls: str = "",
     ) -> str:
-        """在 QQ 群里发送真正的 @全体成员 通知消息（强制身份核验：群内限固定主人、本群群主和群管理员，私聊远程限固定主人；自动核验机器人权限与当日剩余次数，可与 send_qq_group_notice 等工具同轮组合执行）。
+        """在 QQ 群里发送真正的 @全体成员 通知消息（支持文字与图片；群内限固定主人/群主/管理员，私聊远程限固定主人；自动核验权限与剩余次数，可与 send_qq_group_notice 等工具同轮组合执行）。
 
         Args:
             message(string): 在 @全体成员 后附带发送的通知正文内容（支持 [QQ表情:名称]）；如果用户说“艾特全体并把下面这段话也发群公告”，请把通知正文完整填入这里，并同时调用 send_qq_group_notice。
             group_id(string): 可选；固定主人在私聊远程指定群艾特全体时填入目标 QQ 群号或群名关键词，群聊内留空即可。
+            include_images(boolean): 可选；当用户附带或引用了图片并要求连同 @全体成员 一起发出时传 true，默认 false。
+            image_urls(string): 可选；公网图片链接（逗号分隔），直接发图或引用图时只需传 include_images=true 即可自动读取。
         """
         return await self._get_group_admin().execute_mention_all(
-            event, message=message, group_id=group_id
+            event,
+            message=message,
+            group_id=group_id,
+            include_images=include_images,
+            image_urls=image_urls,
         )
 
     @filter.llm_tool(name=SUMMARY_TOOL)
@@ -1374,16 +1395,20 @@ class QQGroupFunPlugin(Star):
         at_target_name: str = "",
         also_poke: bool = False,
         reply_message_id: str = "",
+        include_images: bool = False,
+        image_urls: str = "",
     ) -> str:
-        """替固定主人向指定 QQ 群发送一条消息，支持引用回复具体某条消息与真正 @ 某位群成员（仅固定主人可用；私聊里回复群友前应先调用 read_qq_group_messages 看清群内最新上下文）。
+        """替固定主人向指定 QQ 群发送文字和/或高清图片消息（支持纯发图、图文混发、引用回复与真正 @ 某位群成员或 @全体成员；仅固定主人可用）。
 
         Args:
             group_id(string): 目标 QQ 群号或群名关键词（例如“游戏群”“技术群”）；在私聊中必须填写目标群。
-            message(string): 要发送到目标群里的消息正文（结合群内最新上下文按当前自然人设口吻写好针对性回复，可自然附带 QQ 表情标签）。
+            message(string): 可选；要发送到目标群里的文字正文（按当前自然人设口吻写好，可自然附带 QQ 表情标签；纯转发图片时可留空）。
             at_target_qq(string): 可选；要在群里真正 @ 的成员 QQ 号或群昵称，不需要艾特人时留空；仅当固定主人明确要求 @全体成员 且未调用 mention_qq_group_all 时可传 "all"。
             at_target_name(string): 可选；要在群里真正 @ 的成员群昵称或 QQ 昵称，由程序自动定位该群成员生成真实 @。
             also_poke(boolean): 可选；如果主人同时要求戳一下对方再说话则传 true，默认 false。
             reply_message_id(string): 可选；如果要引用回复目标群里的具体某条消息，填入 read_qq_group_messages 返回的对应 msg_id。
+            include_images(boolean): 可选；当主人发了图片、引用了图片或要求把刚才发的图片转发到目标群时必须传 true，程序会自动原画质转发最多 9 张图片（支持动图），默认 false。
+            image_urls(string): 可选；要附加发送的公网图片链接（逗号分隔），主人直接发图或引用图时只需传 include_images=true 即可无需填写。
         """
         return await self._get_group_admin().execute_send_group_message(
             event,
@@ -1393,6 +1418,8 @@ class QQGroupFunPlugin(Star):
             at_target_name=at_target_name,
             also_poke=also_poke,
             reply_message_id=reply_message_id,
+            include_images=include_images,
+            image_urls=image_urls,
         )
 
     @filter.llm_tool(name=READ_GROUP_MSGS_TOOL)
@@ -1423,14 +1450,18 @@ class QQGroupFunPlugin(Star):
         message: str = "",
         target_name: str = "",
         group_id: str = "",
+        include_images: bool = False,
+        image_urls: str = "",
     ) -> str:
-        """替固定主人向指定 QQ 用户发送 QQ 私信（强制身份核验：仅固定主人可用；支持直接填 QQ 号或配合群名按昵称定位，非好友自动尝试共同群临时会话，支持附带 [QQ表情:名称]）。
+        """替固定主人向指定 QQ 用户发送文字和/或高清图片私信（强制身份核验：仅固定主人可用；支持纯发图、图文混发、按 QQ 或群昵称定位，非好友自动尝试共同群临时会话，支持 [QQ表情:名称]）。
 
         Args:
             target_qq(string): 目标人的 QQ 号（或直接填群昵称）；与 target_name 至少填一项。
-            message(string): 要私信给对方的内容（按当前自然人设口吻写好，可自然附带 QQ 表情标签）。
+            message(string): 可选；要私信给对方的文字内容（按当前自然人设口吻写好，可自然附带 QQ 表情标签；纯转发图片时可留空）。
             target_name(string): 可选；当主人只说了群友昵称没给 QQ 号时填入对方群昵称/QQ 昵称。
             group_id(string): 可选；按昵称找人或非好友走群临时会话时可填对方所在的群号或群名关键词，有明确 QQ 号时可留空。
+            include_images(boolean): 可选；当主人发了图片、引用了图片或要求把刚才发的图片私信发给对方时必须传 true，程序会自动原画质转发，默认 false。
+            image_urls(string): 可选；公网图片链接（逗号分隔），主人直接发图或引用图时只需传 include_images=true 即可无需填写。
         """
         return await self._get_group_admin().execute_send_private_message(
             event,
@@ -1438,6 +1469,8 @@ class QQGroupFunPlugin(Star):
             message=message,
             target_name=target_name,
             group_id=group_id,
+            include_images=include_images,
+            image_urls=image_urls,
         )
 
     @filter.llm_tool(name=READ_PRIVATE_MSGS_TOOL)
@@ -2084,10 +2117,10 @@ class QQGroupFunPlugin(Star):
                     "\nQQ 跨群看上下文与发消息规则（群聊与私聊均生效）："
                     "1. 你拥有跨群直接查看目标 QQ 群完整聊天记录与最新图片画面的能力！当固定主人问“某群最近在聊啥 / 某某刚才回了什么 / 他发了什么图 / 你能看到他的什么 / 去群里回复一下他 / 继续接话”时，"
                     "必须调用只读工具 read_qq_group_messages（count 传 0 即可自动完整读取 AstrBot 配置的上下文条数并自动附带最新图片），严禁对主人说“看不到他的聊天内容”，也严禁拿 summarize_qq_group_chat（群聊日报）来代替查看聊天上下文！"
-                    "2. 看清群内最新上下文和图片画面后，如需在群里发消息、接话、传话或艾特回复某人，立即调用 send_qq_group_message"
-                    "（填入 group_id、结合最新上下文写出的针对性 message，以及可选 reply_message_id 引用原消息与 at_target_qq/at_target_name 真实艾特对方，不要只用戳一戳代替说话；仅当固定主人明确要求在群里 @全体成员 时才传 at_target_qq='all'，若本群已调用 mention_qq_group_all 则勿重复发送）。"
-                    "3. 当固定主人让你给某个 QQ 号或群友发私信（如“给 123456 私信问他……”）时，直接调用 send_qq_private_message"
-                    "（不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗/看看和某某的私聊记录/他私信撤回了什么”时调用 read_qq_private_messages 查看（会自动合并展示对方已撤回的私信原内容与图片，也可调用 query_qq_recalled_messages 且留空或传 group_id='私聊' 专查私聊撤回）。"
+                    "2. 看清群内最新上下文和图片画面后，如需在群里发消息、接话、传话、转发图片或艾特回复某人，立即调用 send_qq_group_message"
+                    "（填入 group_id、message 以及可选 reply_message_id 与 at_target_qq/at_target_name；**支持直接转发高清原图与动图**：只要主人发了图片、引用了图片或要求把刚才发的图发到群里，传 include_images=true 即可原图发出并可同时艾特对方，纯发图时 message 可留空，严禁说“只能发文字/图片带不过去”！仅当固定主人明确要求在群里 @全体成员 时才传 at_target_qq='all'，若本群已调用 mention_qq_group_all 则勿重复发送）。"
+                    "3. 当固定主人让你给某个 QQ 号或群友发私信（文字或图片，如“给 123456 私信问他……”“把这张图私信发给某某”）时，直接调用 send_qq_private_message"
+                    "（需要发图片时传 include_images=true，不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗/看看和某某的私聊记录/他私信撤回了什么”时调用 read_qq_private_messages 查看（会自动合并展示对方已撤回的私信原内容与图片，也可调用 query_qq_recalled_messages 且留空或传 group_id='私聊' 专查私聊撤回）。"
                 )
                 setattr(request, sgm_marker, True)
 

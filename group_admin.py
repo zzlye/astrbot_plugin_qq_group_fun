@@ -1758,6 +1758,8 @@ class GroupAdminService:
         self._private_inbox_loaded = False
         self._private_inbox_dir = self._resolve_private_inbox_dir()
         self._owner_forwarded_notices: deque[dict] = deque(maxlen=15)
+        # 缓存主人近期在私聊/群聊发出的原图引用（5 分钟有效），支持先发图、下一句再要求转发到群或私信。
+        self._recent_sender_images: dict[tuple[str, str], tuple[float, list[str]]] = {}
         self.recall_archive = RecallArchiveService(config)
         self.ad_offenses = AdOffenseStore(config)
 
@@ -2406,6 +2408,8 @@ class GroupAdminService:
                     raw_img_urls.append(u)
 
         all_image_parts = [p for p in parts if isinstance(p, Image)]
+        if is_owner and (raw_img_urls or all_image_parts):
+            self.remember_sender_images(event, sender)
         raw_image_parts = all_image_parts[:2]
         # 仅对已开启广告巡检白名单群的普通成员图片立刻做内存快照，防止后续临时文件清理钩子删掉原图。
         should_snapshot_img = (
@@ -3216,8 +3220,10 @@ class GroupAdminService:
         content: str = "",
         pinned: bool = False,
         group_id: str = "",
+        include_images: bool = False,
+        image_url: str = "",
     ) -> str:
-        """发布新群公告（强制身份核验：群内限主人/群主/管理，私聊遥控限固定主人；支持与 @全体成员 等多操作协同）。"""
+        """发布新群公告（强制身份核验：群内限主人/群主/管理，私聊遥控限固定主人；支持文字、置顶与附带配图，及与 @全体成员 等多操作协同）。"""
         action_key = "send_notice"
         owner_qq = self.config.get("owner_qq", "")
         if not self.config.get("group_admin_enabled", True):
@@ -3267,7 +3273,15 @@ class GroupAdminService:
             )
 
         clean_content = str(content or "").strip()[:1500]
-        if not clean_content:
+        notice_imgs: list[str] = []
+        if bool(include_images) or str(image_url or "").strip():
+            notice_imgs = await self.collect_outbound_images(
+                event,
+                extra_urls=image_url,
+                max_count=1,
+                allow_recent_fallback=bool(include_images),
+            )
+        if not clean_content and not notice_imgs:
             return await self._finish_admin(
                 event, action_key, "empty_content",
                 "没有提供要发布的群公告正文内容，因此没有发布；请自然询问具体要写什么公告内容。",
@@ -3279,10 +3293,12 @@ class GroupAdminService:
         kwargs = {"group_id": int(gid), "content": clean_content}
         if pinned:
             kwargs["pinned"] = 1
+        if notice_imgs:
+            kwargs["image"] = notice_imgs[0]
         try:
             res = await asyncio.wait_for(
                 bot.call_action(action="_send_group_notice", **kwargs),
-                timeout=10.0,
+                timeout=15.0,
             )
             if isinstance(res, dict) and (
                 res.get("status") == "failed"
@@ -3292,10 +3308,11 @@ class GroupAdminService:
             # 发布成功后立即失效本群公告缓存，确保下次查公告立即可见。
             self._notice_cache.pop(gid, None)
             logger.info(
-                "[Q群趣味插件] 已发布群公告：group=%s pinned=%s len=%s operator=%s remote=%s",
+                "[Q群趣味插件] 已发布群公告：group=%s pinned=%s len=%s imgs=%s operator=%s remote=%s",
                 gid,
                 bool(pinned),
                 len(clean_content),
+                len(notice_imgs),
                 identity.sender_qq,
                 is_remote,
             )
@@ -3311,12 +3328,13 @@ class GroupAdminService:
                 identity=identity,
             )
 
-        preview = _sanitize_inline_text(clean_content, 40)
+        preview = _sanitize_inline_text(clean_content or "（配图公告）", 40)
         pin_note = "并已置顶" if pinned else ""
+        img_note = "（含 1 张配图）" if notice_imgs else ""
         where_note = f"在{group_label}" if is_remote else "在本群"
         return await self._finish_admin(
             event, action_key, "success",
-            f"已成功{where_note}发布新群公告{pin_note}（内容摘要：{preview}）。",
+            f"已成功{where_note}发布新群公告{pin_note}{img_note}（内容摘要：{preview}）。",
             f"已经在{group_label}把新群公告发好{pin_note}啦～" if is_remote else f"新群公告已经帮你发好{pin_note}啦～",
             identity=identity,
         )
@@ -3326,8 +3344,10 @@ class GroupAdminService:
         event,
         message: str = "",
         group_id: str = "",
+        include_images: bool = False,
+        image_urls: str = "",
     ) -> str:
-        """在 QQ 群里真正 @全体成员 并附带发送通知内容（群内限固定主人/群主/管理员，私聊远程限固定主人；支持多操作协同）。"""
+        """在 QQ 群里真正 @全体成员 并附带发送文字/图片通知（群内限固定主人/群主/管理员，私聊远程限固定主人；支持多操作协同）。"""
         action_key = "mention_all"
         owner_qq = self.config.get("owner_qq", "")
         if not self.config.get("group_admin_enabled", True):
@@ -3386,6 +3406,14 @@ class GroupAdminService:
             )
 
         raw_msg = str(message or "").strip()[:1500]
+        attached_imgs: list[str] = []
+        if bool(include_images) or str(image_urls or "").strip():
+            attached_imgs = await self.collect_outbound_images(
+                event,
+                extra_urls=image_urls,
+                max_count=9,
+                allow_recent_fallback=bool(include_images),
+            )
         outbound_segs: list[dict] = [{"type": "at", "data": {"qq": "all"}}]
         if raw_msg:
             outbound_segs.append({"type": "text", "data": {"text": " "}})
@@ -3400,6 +3428,8 @@ class GroupAdminService:
                     outbound_segs.append({"type": "text", "data": {"text": strip_qq_face_tags(raw_msg)}})
             else:
                 outbound_segs.append({"type": "text", "data": {"text": strip_qq_face_tags(raw_msg)}})
+        for img_b64 in attached_imgs:
+            outbound_segs.append({"type": "image", "data": {"file": img_b64}})
 
         mark_turn_op_done(event, op_key)
         try:
@@ -3409,7 +3439,7 @@ class GroupAdminService:
                     group_id=int(gid),
                     message=outbound_segs,
                 ),
-                timeout=10.0,
+                timeout=15.0,
             )
             if isinstance(res, dict) and (
                 res.get("status") == "failed"
@@ -3417,9 +3447,10 @@ class GroupAdminService:
             ):
                 raise RuntimeError(extract_action_error_text(res) or "接口返回失败")
             logger.info(
-                "[Q群趣味插件] 已真实艾特全体成员：group=%s len=%s operator=%s remote=%s",
+                "[Q群趣味插件] 已真实艾特全体成员：group=%s len=%s imgs=%s operator=%s remote=%s",
                 gid,
                 len(raw_msg),
+                len(attached_imgs),
                 identity.sender_qq,
                 is_remote,
             )
@@ -3440,10 +3471,11 @@ class GroupAdminService:
         rem_note = ""
         if rem_group is not None and rem_group > 0:
             rem_note = f"（本群今日约剩 {max(0, rem_group - 1)} 次）"
-        content_note = f"并发送内容：「{preview}」" if preview else "（未附带额外正文）"
+        img_note = f"（附带 {len(attached_imgs)} 张图片）" if attached_imgs else ""
+        content_note = f"并发送内容：「{preview}」" if preview else ("并发送图片" if attached_imgs else "（未附带额外正文）")
         return await self._finish_admin(
             event, action_key, "success",
-            f"已成功{where_note}真实艾特全体成员{content_note}{rem_note}。",
+            f"已成功{where_note}真实艾特全体成员{content_note}{img_note}{rem_note}。",
             f"已经在{group_label}艾特全体成员通知大家啦～" if is_remote else "已经艾特全体成员通知大家啦～",
             identity=identity,
         )
@@ -4019,8 +4051,10 @@ class GroupAdminService:
         at_target_name: str = "",
         also_poke: bool = False,
         reply_message_id: str = "",
+        include_images: bool = False,
+        image_urls: str = "",
     ) -> str:
-        """向指定 QQ 群发送消息并可选引用回复与真正 @ 指定成员（仅固定主人可用；返回结果给带完整上下文的主模型自然汇报）。"""
+        """向指定 QQ 群发送文字与/或高清图片消息，支持引用回复与真正 @ 指定成员或 @全体成员（仅固定主人可用）。"""
         action_key = "send_group_msg"
 
         def _ret(status: str, text: str) -> str:
@@ -4055,10 +4089,27 @@ class GroupAdminService:
         raw_msg = str(message or "").strip()[:1000]
         raw_at_qq = str(at_target_qq or "").strip()
         raw_at_name = str(at_target_name or "").strip()
-        if not raw_msg and not raw_at_qq and not raw_at_name:
+
+        # 收集待转发的高清原图/动图：显式要求 include_images / image_urls，或正文为空且当前消息附带图片时自动携带。
+        attached_imgs: list[str] = []
+        wants_images = bool(include_images) or bool(str(image_urls or "").strip())
+        if wants_images or not raw_msg:
+            attached_imgs = await self.collect_outbound_images(
+                event,
+                extra_urls=image_urls,
+                max_count=9,
+                allow_recent_fallback=bool(include_images),
+            )
+
+        if not raw_msg and not attached_imgs and not raw_at_qq and not raw_at_name:
             return _ret(
                 "empty_content",
-                f"没有提供要发送到{group_label}的消息内容或艾特对象，因此尚未发送；请自然询问主人想在群里说什么。",
+                f"没有提供要发送到{group_label}的消息内容、图片或艾特对象，因此尚未发送；请自然询问主人想在群里发什么。",
+            )
+        if bool(include_images) and not attached_imgs and not raw_msg:
+            return _ret(
+                "empty_content",
+                f"未能从当前消息或引用消息中提取到有效图片，尚未向{group_label}发送；请如实告知主人重新发一下图片或引用那张图片。",
             )
 
         # 固定主人允许触发真正 @全体成员（与 mention_qq_group_all 共享同群防重锁与当日剩余次数校验）。
@@ -4139,6 +4190,8 @@ class GroupAdminService:
                     outbound_segs.append({"type": "text", "data": {"text": strip_qq_face_tags(raw_msg)}})
             else:
                 outbound_segs.append({"type": "text", "data": {"text": strip_qq_face_tags(raw_msg)}})
+        for img_b64 in attached_imgs:
+            outbound_segs.append({"type": "image", "data": {"file": img_b64}})
 
         poked_ok = False
         if bool(also_poke) and at_qq and at_qq != "all" and at_qq != normalize_qq(event.get_self_id()):
@@ -4157,7 +4210,7 @@ class GroupAdminService:
                     group_id=int(gid),
                     message=outbound_segs,
                 ),
-                timeout=10.0,
+                timeout=15.0,
             )
             if isinstance(res, dict) and (
                 res.get("status") == "failed"
@@ -4165,11 +4218,12 @@ class GroupAdminService:
             ):
                 raise RuntimeError(extract_action_error_text(res) or "接口返回失败")
             logger.info(
-                "[Q群趣味插件] 已跨群发送消息：group=%s at=%s poke=%s len=%s operator=%s",
+                "[Q群趣味插件] 已跨群发送消息：group=%s at=%s poke=%s len=%s imgs=%s operator=%s",
                 gid,
                 at_qq or "-",
                 poked_ok,
                 len(raw_msg),
+                len(attached_imgs),
                 identity.sender_qq,
             )
         except asyncio.CancelledError:
@@ -4186,10 +4240,12 @@ class GroupAdminService:
         at_note = f"并艾特了群友「{at_disp}」" if at_qq else "（未艾特任何人）"
         reply_note = "（已引用对方原消息）" if (clean_reply_mid and clean_reply_mid.lstrip("-").isdigit()) else ""
         poke_note = "（还顺手戳了一下对方）" if poked_ok else ""
+        img_note = f"（已附带发送 {len(attached_imgs)} 张图片）" if attached_imgs else ""
+        body_desc = f"「{preview}」" if preview else (f"（纯图片 {len(attached_imgs)} 张）" if attached_imgs else "（仅艾特）")
         return _ret(
             "success",
-            f"已成功向 QQ 群{group_label}发送群消息{at_note}{reply_note}{poke_note}，实际发到群里的内容是：「{preview or '（仅艾特）'}」。"
-            "请直接结合你和主人的当前私聊上下文，用平时人设口吻简短告知主人已发到该群即可，切勿重复调用发送工具。",
+            f"已成功向 QQ 群{group_label}发送群消息{at_note}{reply_note}{poke_note}{img_note}，实际发到群里的内容是：{body_desc}。"
+            "请直接结合你和主人的当前聊天上下文，用平时人设口吻简短告知主人已发好即可，切勿重复调用发送工具。",
         )
 
     def _resolve_astrbot_group_context_count(self, event, group_id: str) -> int:
@@ -4632,6 +4688,194 @@ class GroupAdminService:
             return s, hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()
         return "", ""
 
+    def remember_sender_images(self, event, sender_qq: str) -> None:
+        """缓存发送者本条消息附带的图片引用（保留 5 分钟），支持先发图再在下一句要求转发到群或私信。"""
+        uid = normalize_qq(sender_qq)
+        if not uid:
+            return
+        gid = normalize_qq(event.get_group_id()) if hasattr(event, "get_group_id") else ""
+        refs: list[str] = []
+        seen: set[str] = set()
+
+        def _add(v: str) -> None:
+            s = html.unescape(str(v or "").strip())
+            if s and s not in seen:
+                seen.add(s)
+                refs.append(s)
+
+        parts = event.get_messages() if hasattr(event, "get_messages") else []
+        img_parts = [p for p in parts if isinstance(p, Image)]
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw, dict) and isinstance(raw.get("message"), list):
+            img_idx = 0
+            for seg in raw["message"]:
+                if not isinstance(seg, dict):
+                    continue
+                stype = str(seg.get("type") or "").lower()
+                sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                if stype == "image":
+                    paired = img_parts[img_idx] if img_idx < len(img_parts) else None
+                    img_idx += 1
+                    u = str(sdata.get("url") or sdata.get("file") or "").strip()
+                    if not u and paired is not None:
+                        u = str(
+                            getattr(paired, "url", "")
+                            or getattr(paired, "file", "")
+                            or getattr(paired, "path", "")
+                            or ""
+                        ).strip()
+                    _add(u)
+                elif stype == "mface" and sdata.get("url"):
+                    _add(str(sdata.get("url") or "").strip())
+            for extra_comp in img_parts[img_idx:]:
+                for attr in ("url", "file", "path"):
+                    v = str(getattr(extra_comp, attr, "") or "").strip()
+                    if v:
+                        _add(v)
+                        break
+        else:
+            for p in img_parts:
+                for attr in ("url", "file", "path"):
+                    v = str(getattr(p, attr, "") or "").strip()
+                    if v:
+                        _add(v)
+                        break
+
+        if not refs:
+            return
+        now = time.monotonic()
+        self._recent_sender_images[(gid or "private", uid)] = (now, refs[:9])
+        if len(self._recent_sender_images) > 128:
+            cutoff = now - 300.0
+            self._recent_sender_images = {
+                k: v for k, v in self._recent_sender_images.items() if v[0] >= cutoff
+            }
+
+    async def collect_outbound_images(
+        self,
+        event,
+        extra_urls: str = "",
+        *,
+        max_count: int = 9,
+        allow_recent_fallback: bool = False,
+    ) -> list[str]:
+        """收集待随群消息/私信/公告发送的原图或动图（保留原画质与 GIF 动图，SHA-256 严格去重）。
+
+        来源优先级：显式传入链接 -> 当前消息附带图片 -> 引用消息内图片 -> （可选）同会话 5 分钟内刚发的上一张图。
+        """
+        candidates: list[tuple[str, object]] = []
+        seen_raw: set[str] = set()
+
+        def _add_cand(val: str, comp=None) -> None:
+            s = html.unescape(str(val or "").strip())
+            if s and s not in seen_raw:
+                seen_raw.add(s)
+                candidates.append((s, comp))
+
+        # 1. 显式传入的公网图片 URL / base64
+        if extra_urls:
+            for token in re.split(r"[\s,，]+", str(extra_urls).strip()):
+                u = html.unescape(token.strip())
+                if u.startswith(("http://", "https://", "base64://")):
+                    _add_cand(u)
+
+        # 2. 单一数据源配对当前消息中的图片与动图表情
+        parts = event.get_messages() if hasattr(event, "get_messages") else []
+        img_parts = [p for p in parts if isinstance(p, Image)]
+        reply_id = ""
+        for p in parts:
+            if isinstance(p, Reply) and not reply_id:
+                reply_id = str(getattr(p, "id", "") or "").strip()
+
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw, dict) and isinstance(raw.get("message"), list):
+            img_idx = 0
+            for seg in raw["message"]:
+                if not isinstance(seg, dict):
+                    continue
+                stype = str(seg.get("type") or "").lower()
+                sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                if stype == "image":
+                    paired = img_parts[img_idx] if img_idx < len(img_parts) else None
+                    img_idx += 1
+                    u = str(sdata.get("url") or sdata.get("file") or "").strip()
+                    if not u and paired is not None:
+                        u = str(
+                            getattr(paired, "url", "")
+                            or getattr(paired, "file", "")
+                            or getattr(paired, "path", "")
+                            or ""
+                        ).strip()
+                    if u or paired is not None:
+                        _add_cand(u or f"__img_{img_idx}", paired)
+                elif stype == "mface" and sdata.get("url"):
+                    _add_cand(str(sdata.get("url") or "").strip())
+                elif stype == "reply" and not reply_id:
+                    reply_id = str(sdata.get("id") or "").strip()
+            for extra_comp in img_parts[img_idx:]:
+                for attr in ("url", "file", "path"):
+                    v = str(getattr(extra_comp, attr, "") or "").strip()
+                    if v:
+                        _add_cand(v, extra_comp)
+                        break
+        else:
+            for p in img_parts:
+                for attr in ("url", "file", "path"):
+                    v = str(getattr(p, attr, "") or "").strip()
+                    if v:
+                        _add_cand(v, p)
+                        break
+
+        # 3. 若引用了某条带图消息，调用 get_msg 拉取被引用消息里的图片
+        bot = getattr(event, "bot", None)
+        if reply_id and bot is not None and len(candidates) < max_count:
+            try:
+                mid_val = int(reply_id) if reply_id.lstrip("-").isdigit() else reply_id
+                quoted = await asyncio.wait_for(
+                    bot.call_action(action="get_msg", message_id=mid_val),
+                    timeout=4.0,
+                )
+                qdata = quoted.get("data", quoted) if isinstance(quoted, dict) else quoted
+                if isinstance(qdata, dict) and isinstance(qdata.get("message"), list):
+                    for seg in qdata["message"]:
+                        if not isinstance(seg, dict):
+                            continue
+                        stype = str(seg.get("type") or "").lower()
+                        sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                        if stype == "image":
+                            u = str(sdata.get("url") or sdata.get("file") or "").strip()
+                            if u:
+                                _add_cand(u)
+                        elif stype == "mface" and sdata.get("url"):
+                            _add_cand(str(sdata.get("url") or "").strip())
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+        # 4. 显式要求转发图片且本条/引用均无图时，兜底取发送者在当前会话 5 分钟内刚发过的图片
+        if allow_recent_fallback and not candidates:
+            gid = normalize_qq(event.get_group_id()) if hasattr(event, "get_group_id") else ""
+            sender = normalize_qq(event.get_sender_id()) if hasattr(event, "get_sender_id") else ""
+            cached = self._recent_sender_images.get((gid or "private", sender))
+            if cached and (time.monotonic() - cached[0] <= 300.0):
+                for u in cached[1]:
+                    _add_cand(u)
+
+        # 5. 逐张转为原样字节 base64://... 并按 SHA-256 严格去重，完整保留原画质与 GIF 动图
+        out: list[str] = []
+        seen_digests: set[str] = set()
+        for ref, comp in candidates:
+            if len(out) >= max_count:
+                break
+            resolved, digest = await self._resolve_private_image_ref(ref, comp)
+            if not resolved or (digest and digest in seen_digests):
+                continue
+            if digest:
+                seen_digests.add(digest)
+            out.append(resolved)
+        return out
+
     async def record_incoming_private_message(self, event, sender_qq: str) -> None:
         """记录非主人发来的 QQ 私聊/群临时会话消息（含纯图、动图表情、语音、文件）；按开关立刻转发给固定主人，绝不响应非主人。"""
         uid = normalize_qq(sender_qq)
@@ -5017,8 +5261,10 @@ class GroupAdminService:
         message: str = "",
         target_name: str = "",
         group_id: str = "",
+        include_images: bool = False,
+        image_urls: str = "",
     ) -> str:
-        """替固定主人向指定 QQ 发送私信（支持 QQ 号或群昵称定位、QQ 原生表情；非好友自动尝试共同群临时会话；仅固定主人可用）。"""
+        """替固定主人向指定 QQ 发送文字与/或高清图片私信（支持 QQ 号或群昵称定位、QQ 原生表情；非好友自动尝试共同群临时会话；仅固定主人可用）。"""
         action_key = "send_private_msg"
 
         def _ret(status: str, text: str) -> str:
@@ -5049,8 +5295,17 @@ class GroupAdminService:
             return _ret("offline", "QQ 连接暂时不在，未能发送私信。")
 
         raw_msg = str(message or "").strip()[:1000]
-        if not raw_msg:
-            return _ret("empty_content", "没有提供要私信给对方的内容，尚未发送；请询问主人想私信说什么。")
+        attached_imgs: list[str] = []
+        wants_images = bool(include_images) or bool(str(image_urls or "").strip())
+        if wants_images or not raw_msg:
+            attached_imgs = await self.collect_outbound_images(
+                event,
+                extra_urls=image_urls,
+                max_count=9,
+                allow_recent_fallback=bool(include_images),
+            )
+        if not raw_msg and not attached_imgs:
+            return _ret("empty_content", "没有提供要私信给对方的文字内容或图片，尚未发送；请询问主人想私信发什么。")
 
         raw_tqq = str(target_qq or "").strip()
         raw_tname = str(target_name or "").strip()
@@ -5148,14 +5403,32 @@ class GroupAdminService:
             if disp != uid:
                 self._known_names[uid] = disp
 
-        # 组装 OneBot 消息段（支持 QQ 原生表情）。
-        face_on = bool(self.config.get("qq_face_enabled", True))
-        face_max = bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
-        if face_on:
-            parsed_segs, _ = parse_qq_face_segments(raw_msg, max_faces=face_max)
-            outbound_msg = segments_to_onebot_message(parsed_segs) or strip_qq_face_tags(raw_msg)
+        # 组装 OneBot 消息段（支持 QQ 原生表情与高清原图/动图）。
+        if attached_imgs:
+            dm_segs: list[dict] = []
+            if raw_msg:
+                face_on = bool(self.config.get("qq_face_enabled", True))
+                face_max = bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
+                if face_on:
+                    parsed_segs, _ = parse_qq_face_segments(raw_msg, max_faces=face_max)
+                    msg_segs = segments_to_onebot_message(parsed_segs)
+                    if isinstance(msg_segs, list) and msg_segs:
+                        dm_segs.extend(msg_segs)
+                    else:
+                        dm_segs.append({"type": "text", "data": {"text": strip_qq_face_tags(raw_msg)}})
+                else:
+                    dm_segs.append({"type": "text", "data": {"text": strip_qq_face_tags(raw_msg)}})
+            for img_b64 in attached_imgs:
+                dm_segs.append({"type": "image", "data": {"file": img_b64}})
+            outbound_msg = dm_segs
         else:
-            outbound_msg = strip_qq_face_tags(raw_msg)
+            face_on = bool(self.config.get("qq_face_enabled", True))
+            face_max = bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
+            if face_on:
+                parsed_segs, _ = parse_qq_face_segments(raw_msg, max_faces=face_max)
+                outbound_msg = segments_to_onebot_message(parsed_segs) or strip_qq_face_tags(raw_msg)
+            else:
+                outbound_msg = strip_qq_face_tags(raw_msg)
 
         async def _try_send(use_gid: str = "") -> tuple[bool, str, str]:
             kwargs = {"user_id": int(uid), "message": outbound_msg}
@@ -5221,7 +5494,10 @@ class GroupAdminService:
             )
 
         now = time.time()
-        preview = _sanitize_inline_text(strip_qq_face_tags(raw_msg) or raw_msg, 120)
+        preview = _sanitize_inline_text(
+            strip_qq_face_tags(raw_msg) or raw_msg or (f"[图片×{len(attached_imgs)}]" if attached_imgs else ""),
+            120,
+        )
         self._outbound_private_targets[uid] = (now, disp)
         if len(self._outbound_private_targets) > 100:
             cutoff = now - 7200.0
@@ -5238,9 +5514,9 @@ class GroupAdminService:
                 "sender_name": "机器人自己",
                 "direction": "out",
                 "text": preview,
-                "has_image": False,
+                "has_image": bool(attached_imgs),
                 "image_files": [],
-                "img_refs": [],
+                "img_refs": attached_imgs[:2],
                 "recalled": False,
                 "recalled_at": 0.0,
                 "recalled_time_str": "",
@@ -5248,11 +5524,12 @@ class GroupAdminService:
         )
         self._save_private_inbox()
         logger.info(
-            "[Q群趣味插件] 已主动发送私信：target=%s(%s) temp_group=%s len=%s operator=%s",
+            "[Q群趣味插件] 已主动发送私信：target=%s(%s) temp_group=%s len=%s imgs=%s operator=%s",
             disp,
             uid,
             via_temp_group or "-",
             len(raw_msg),
+            len(attached_imgs),
             identity.sender_qq,
         )
         via_note = (
@@ -5260,9 +5537,10 @@ class GroupAdminService:
             if via_temp_group
             else ""
         )
+        img_note = f"（附带 {len(attached_imgs)} 张图片）" if attached_imgs else ""
         return _ret(
             "success",
-            f"已成功向「{disp}」（QQ {uid}）发送 QQ 私信{via_note}，发送内容为：「{preview}」。"
+            f"已成功向「{disp}」（QQ {uid}）发送 QQ 私信{via_note}{img_note}，发送内容为：「{preview}」。"
             "如果对方之后回复了这条私信，系统也会第一时间把回复转告主人。请用平时人设口吻简短告知主人已发好即可，切勿重复发送。",
         )
 

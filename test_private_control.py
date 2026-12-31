@@ -686,6 +686,137 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot_ok.call_action.await_count, 0)
         await plugin.group_admin.close()
 
+    async def test_image_forwarding_for_group_message_private_dm_notice_and_mention_all(self):
+        """验证主人把图片转发到群（含纯发图+@人、&amp;去重、高清原样字节）、先单独发图再下一句私信转发、发带图群公告与带图@全体成员。"""
+        import base64
+        from astrbot.api.message_components import Image
+
+        # 生成一张 1024x512 的高清 PNG（确保不会像头像一样被压扁缩小成 640px JPEG）
+        buf = io.BytesIO()
+        PILImage.new("RGB", (1024, 512), (40, 120, 200)).save(buf, format="PNG")
+        hd_png = buf.getvalue()
+        expected_png_b64 = "base64://" + base64.b64encode(hd_png).decode("ascii")
+
+        gid = "300000088"
+        groups = [{"group_id": int(gid), "group_name": "游戏同好交流群", "member_count": 30}]
+        members = [
+            {"user_id": int(OWNER), "nickname": "大主人", "card": "大主人", "role": "owner"},
+            {"user_id": int(TARGET), "nickname": "六花测试", "card": "六花花", "role": "member"},
+        ]
+
+        async def fake_action(action, **kw):
+            if action == "get_group_list":
+                return groups
+            if action == "get_group_member_list":
+                return members
+            if action == "get_stranger_info":
+                return {"user_id": int(kw.get("user_id", 0)), "nickname": "六花测试"}
+            if action == "get_group_at_all_remain":
+                return {"can_at_all": True, "remain_at_all_count_for_group": 10, "remain_at_all_count_for_uin": 10}
+            return {"status": "ok", "retcode": 0, "data": {"message_id": 8888}}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin(
+            {
+                "owner_qq": OWNER,
+                "bot_aliases": ["小助手"],
+                "private_control_enabled": True,
+                "private_owner_only": True,
+                "private_require_alias": True,
+                "group_admin_whitelist": [gid],
+            }
+        )
+
+        # 1. 还原截图场景：主人私聊发“小助手把这张图片发给六花在游戏群里，艾特她”+ 原图（raw 与 Image.url 有 &amp; 差异，严格去重只发 1 张高清 PNG）
+        ev_grp_img = make_private_event("小助手把这张图片发给六花在游戏群里，艾特她", sender=OWNER, bot=bot)
+        ev_grp_img.message_obj.raw_message["message"] = [
+            {"type": "text", "data": {"text": "小助手把这张图片发给六花在游戏群里，艾特她"}},
+            {"type": "image", "data": {"url": "https://example.invalid/wall.png?a=1&amp;b=2"}},
+        ]
+        ev_grp_img.message_obj.message.append(Image(file="wall.png", url="https://example.invalid/wall.png?a=1&b=2"))
+        await plugin.gate_private_chat(ev_grp_img)
+        with patch.object(
+            plugin.group_admin,
+            "_download_raw_image_bytes_sync",
+            return_value=(hd_png, "image/png"),
+        ):
+            res_g = await plugin.send_qq_group_message(
+                ev_grp_img,
+                group_id="游戏群",
+                message="",
+                at_target_name="六花",
+                include_images=True,
+            )
+        self.assertIn("已成功向 QQ 群", res_g)
+        self.assertIn("1 张图片", res_g)
+        grp_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"]
+        self.assertEqual(len(grp_calls), 1)
+        self.assertEqual(
+            grp_calls[0].kwargs["message"],
+            [{"type": "at", "data": {"qq": TARGET}}, {"type": "image", "data": {"file": expected_png_b64}}],
+        )
+
+        # 2. 先单独发图（不叫称呼）-> 下一句“小助手把刚才那张图私信发给六花” -> 自动取 5 分钟内缓存图私信发出！
+        bot.call_action.reset_mock()
+        ev_only_img = make_private_event("", sender=OWNER, bot=bot)
+        ev_only_img.message_obj.raw_message["message"] = [
+            {"type": "image", "data": {"url": "https://example.invalid/solo.png"}}
+        ]
+        ev_only_img.message_obj.message = [Image(file="solo.png", url="https://example.invalid/solo.png")]
+        await plugin.gate_private_chat(ev_only_img)
+        self.assertTrue(ev_only_img.is_stopped())  # 未叫称呼保持静默，但图片已被默默缓存
+
+        ev_dm_prev = make_private_event("小助手把刚才那张图私信发给六花", sender=OWNER, bot=bot)
+        await plugin.gate_private_chat(ev_dm_prev)
+        with patch.object(
+            plugin.group_admin,
+            "_download_raw_image_bytes_sync",
+            return_value=(hd_png, "image/png"),
+        ):
+            res_dm = await plugin.send_qq_private_message(
+                ev_dm_prev,
+                target_name="六花",
+                group_id="游戏群",
+                message="给你看张图",
+                include_images=True,
+            )
+        self.assertIn("已成功向", res_dm)
+        self.assertIn("1 张图片", res_dm)
+        dm_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
+        self.assertEqual(len(dm_calls), 1)
+        self.assertEqual(
+            dm_calls[0].kwargs["message"],
+            [{"type": "text", "data": {"text": "给你看张图"}}, {"type": "image", "data": {"file": expected_png_b64}}],
+        )
+
+        # 3. 带图发群公告 + 带图 @全体成员 同轮组合执行
+        bot.call_action.reset_mock()
+        ev_combo = make_private_event("小助手用刚才那张图去游戏群发群公告并艾特全体", sender=OWNER, bot=bot)
+        await plugin.gate_private_chat(ev_combo)
+        with patch.object(
+            plugin.group_admin,
+            "_download_raw_image_bytes_sync",
+            return_value=(hd_png, "image/png"),
+        ):
+            res_n = await plugin.send_qq_group_notice(ev_combo, content="活动海报", group_id="游戏群", include_images=True)
+            res_a = await plugin.mention_qq_group_all(ev_combo, message="看海报啦", group_id="游戏群", include_images=True)
+        self.assertIn("含 1 张配图", res_n)
+        self.assertIn("附带 1 张图片", res_a)
+        bot.call_action.assert_any_await(
+            action="_send_group_notice", group_id=int(gid), content="活动海报", image=expected_png_b64
+        )
+        bot.call_action.assert_any_await(
+            action="send_group_msg",
+            group_id=int(gid),
+            message=[
+                {"type": "at", "data": {"qq": "all"}},
+                {"type": "text", "data": {"text": " "}},
+                {"type": "text", "data": {"text": "看海报啦"}},
+                {"type": "image", "data": {"file": expected_png_b64}},
+            ],
+        )
+        await plugin.group_admin.close()
+
 
 if __name__ == "__main__":
     unittest.main()
