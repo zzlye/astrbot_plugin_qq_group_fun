@@ -228,26 +228,26 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         # 普通成员尝试禁言、撤回、踢人全部被强制拦截，绝不调用管理接口
         member_ban = make_group_event([At(qq=TARGET), Plain("禁言他")], sender=MEMBER, role="member", bot=bot)
         res = await plugin_offline.ban_qq_member(member_ban, target_qq=TARGET, duration_seconds=600)
-        self.assertIsNone(res)
+        self.assertIsInstance(res, str)
         self.assertEqual(member_ban.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
-        self.assertIn("普通群友不能操作", member_ban.get_result().text)
+        self.assertIn("无权要求禁言", res)
         bot.call_action.assert_not_awaited()
 
         member_kick = make_group_event([At(qq=TARGET), Plain("踢了他")], sender=MEMBER, role="member", bot=bot)
         res = await plugin_offline.kick_qq_member(member_kick, target_qq=TARGET)
-        self.assertIsNone(res)
+        self.assertIsInstance(res, str)
         self.assertEqual(member_kick.get_extra(ADMIN_RESULT_KEY), ("kick", "permission_denied"))
-        self.assertIn("只听主人", member_kick.get_result().text)
+        self.assertIn("仅固定主人", res)
         bot.call_action.assert_not_awaited()
 
         # 群管理员可以禁言，但不能踢人（分层权限）
         admin_kick = make_group_event([At(qq=TARGET), Plain("踢了他")], sender=ADMIN, role="admin", bot=bot)
         res = await plugin_offline.kick_qq_member(admin_kick, target_qq=TARGET)
-        self.assertIsNone(res)
+        self.assertIsInstance(res, str)
         self.assertEqual(admin_kick.get_extra(ADMIN_RESULT_KEY), ("kick", "permission_denied"))
         bot.call_action.assert_not_awaited()
 
-        # 有主模型时：禁言成功后调用无工具主模型生成自然回复、只发一次并清空 result，返回 None 结束循环
+        # 禁言成功后直接返回事实文本给主模型继续多操作或统一自然回复（不再返回 None 截断工具循环）
         admin_ban = make_group_event(
             [At(qq=TARGET), Plain("禁言10分钟")],
             sender=ADMIN,
@@ -256,33 +256,27 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
             with_send=True,
         )
         res = await plugin_live.ban_qq_member(admin_ban, target_qq=TARGET, duration_seconds=600)
-        self.assertIsNone(res)
+        self.assertIsInstance(res, str)
         self.assertEqual(admin_ban.get_extra(ADMIN_RESULT_KEY), ("ban", "success"))
-        main_provider.text_chat.assert_awaited_once()
-        self.assertIsNone(main_provider.text_chat.await_args.kwargs["func_tool"])
-        self.assertIn("可爱的小助手", main_provider.text_chat.await_args.kwargs["system_prompt"])
-        admin_ban.send.assert_awaited_once()
-        self.assertIn("禁言10分钟", admin_ban.send.await_args.args[0].text)
-        self.assertIsNone(admin_ban.get_result())
+        self.assertIn("禁言 10分钟", res)
         ban_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"]
         self.assertEqual(len(ban_calls), 1)
         self.assertEqual(ban_calls[0].kwargs["duration"], 600)
 
-        # 同轮重复调禁言工具直接止损返回 None，不再调 QQ 接口也不再重复发消息
+        # 同轮对同一目标重复调禁言工具直接拦截，不再调 QQ 接口
         repeat = await plugin_live.ban_qq_member(admin_ban, target_qq=TARGET, duration_seconds=600)
-        self.assertIsNone(repeat)
-        admin_ban.send.assert_awaited_once()
+        self.assertIn("切勿重复调用", repeat)
         ban_calls_after = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"]
         self.assertEqual(len(ban_calls_after), 1)
 
-        # 固定主人踢人成功并结束循环；同轮再调直接止损（杜绝重复踢人）
+        # 固定主人踢人成功并返回事实结果；同轮对同一目标再调直接拦截（杜绝重复踢人）
         owner_kick = make_group_event([At(qq=TARGET), Plain("踢出去")], sender=OWNER, role="member", bot=bot)
         res = await plugin_offline.kick_qq_member(owner_kick, target_qq=TARGET)
-        self.assertIsNone(res)
+        self.assertIsInstance(res, str)
         self.assertEqual(owner_kick.get_extra(ADMIN_RESULT_KEY), ("kick", "success"))
-        self.assertIn("请出群里", owner_kick.get_result().text)
+        self.assertIn("移出本群", res)
         repeat_kick = await plugin_offline.kick_qq_member(owner_kick, target_qq=TARGET)
-        self.assertIsNone(repeat_kick)
+        self.assertIn("切勿重复调用", repeat_kick)
         kick_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_kick"]
         self.assertEqual(len(kick_calls), 1)
 
@@ -299,9 +293,9 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         plugin = make_plugin()
         ev = make_group_event([At(qq=ADMIN), Plain("禁言他")], sender=OWNER, role="member", bot=bot)
         res = await plugin.ban_qq_member(ev, target_qq=ADMIN, duration_seconds=600)
-        self.assertIsNone(res)
+        self.assertIsInstance(res, str)
         self.assertEqual(ev.get_extra(ADMIN_RESULT_KEY), ("ban", "protected"))
-        self.assertIn("不能对群管理员执行", ev.get_result().text)
+        self.assertIn("不能对群管理员执行", res)
         ban_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"]
         self.assertEqual(len(ban_calls), 0)
 
@@ -331,9 +325,9 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
             bot=bot,
         )
         res = await plugin.recall_qq_message(ev_reply, count=1)
-        self.assertIsNone(res)
+        self.assertIsInstance(res, str)
         self.assertEqual(ev_reply.get_extra(ADMIN_RESULT_KEY), ("recall", "success"))
-        self.assertIn("撤回啦", ev_reply.get_extra(DELIVERED_REPLY_KEY))
+        self.assertIn("已成功撤回这条被引用的消息", res)
         bot.call_action.assert_any_await(action="delete_msg", message_id=8801)
 
         # 按成员撤回最近 2 条
@@ -344,9 +338,9 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
             bot=bot,
         )
         res2 = await plugin.recall_qq_message(ev_batch, target_qq=TARGET, count=2)
-        self.assertIsNone(res2)
+        self.assertIsInstance(res2, str)
         self.assertEqual(ev_batch.get_extra(ADMIN_RESULT_KEY), ("recall", "success"))
-        self.assertIn("2 条消息", ev_batch.get_extra(DELIVERED_REPLY_KEY))
+        self.assertIn("2 条消息", res2)
         bot.call_action.assert_any_await(action="delete_msg", message_id=9003)
         bot.call_action.assert_any_await(action="delete_msg", message_id=9001)
 
@@ -442,10 +436,10 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         # 3. 群内存在两位“小明”时绝不乱禁，返回 ambiguous_target 并提示候选名单
         bot.call_action.reset_mock()
         ev_amb = make_group_event([Plain("把小明禁言10分钟")], sender=ADMIN, role="admin", bot=bot)
-        await plugin.ban_qq_member(ev_amb, target_name="小明", duration_seconds=600)
+        res_amb = await plugin.ban_qq_member(ev_amb, target_name="小明", duration_seconds=600)
         self.assertEqual(ev_amb.get_extra(ADMIN_RESULT_KEY), ("ban", "ambiguous_target"))
-        self.assertIn("小明一号", ev_amb.get_result().text)
-        self.assertIn("小明二号", ev_amb.get_result().text)
+        self.assertIn("小明一号", res_amb)
+        self.assertIn("小明二号", res_amb)
         self.assertEqual(
             [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"],
             [],
@@ -1648,6 +1642,114 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
                 {"ad_patrol_offense_reset_hours": 0, "_ad_patrol_offense_storage_path": os.path.join(tmpdir, "exp.json")}
             )
             self.assertEqual(store_perm.count_recent(GROUP, MEMBER, now=t0 + 365 * 86400), 1)
+
+    async def test_mention_all_permissions_quota_and_single_turn_multi_action_combos(self):
+        """验证 @全体成员 仅限固定主人/群主/管理员、发送前校验剩余次数，以及同轮组合多操作（艾特全体+群公告、撤回+禁言、同时禁言多人、跨工具防重复艾特全体）。"""
+        target_b = "100000044"
+        remain_state = {"can_at_all": True, "remain_at_all_count_for_group": 10, "remain_at_all_count_for_uin": 10}
+        members = [
+            {"user_id": int(OWNER), "nickname": "大主人", "card": "大主人", "role": "member"},
+            {"user_id": int(ADMIN), "nickname": "管理A", "card": "管理A", "role": "admin"},
+            {"user_id": int(TARGET), "nickname": "小捣蛋A", "card": "小捣蛋A", "role": "member"},
+            {"user_id": int(target_b), "nickname": "小捣蛋B", "card": "小捣蛋B", "role": "member"},
+        ]
+
+        async def fake_action(action, **kw):
+            if action == "get_group_at_all_remain":
+                return dict(remain_state)
+            if action == "get_group_member_list":
+                return members
+            if action == "get_group_member_info":
+                uid = int(kw.get("user_id", 0))
+                for m in members:
+                    if m["user_id"] == uid:
+                        return {**m, "group_id": int(GROUP)}
+                return {"user_id": uid, "nickname": str(uid), "card": "", "role": "member"}
+            if action == "get_group_msg_history":
+                return {"messages": [{"message_id": 9901, "sender": {"user_id": int(TARGET)}}]}
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin({"owner_qq": OWNER, "group_admin_whitelist": [GROUP]})
+
+        # 1. 普通成员严禁艾特全体成员（0 接口调用）
+        ev_member = make_group_event([Plain("艾特全体成员开黑")], sender=MEMBER, role="member", bot=bot)
+        res_mem = await plugin.mention_qq_group_all(ev_member, message="开黑啦")
+        self.assertEqual(ev_member.get_extra(ADMIN_RESULT_KEY), ("mention_all", "permission_denied"))
+        self.assertIn("仅限固定主人、本群群主或群管理员", res_mem)
+        self.assertEqual(
+            [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"], []
+        )
+
+        # 2. 群管理员在同轮同时执行“@全体成员 + 发群公告”（用户真实组合场景）-> 两项均成功返回 str，且同群重复调用被拦
+        ev_combo_admin = make_group_event(
+            [Plain("你艾特下全体成员和群公告也发下面这段话：今晚十点维护")],
+            sender=ADMIN,
+            role="admin",
+            bot=bot,
+        )
+        res_at = await plugin.mention_qq_group_all(ev_combo_admin, message="今晚十点维护")
+        res_notice = await plugin.send_qq_group_notice(ev_combo_admin, content="今晚十点维护", pinned=True)
+        self.assertIsInstance(res_at, str)
+        self.assertIsInstance(res_notice, str)
+        self.assertIn("真实艾特全体成员", res_at)
+        self.assertIn("发布新群公告", res_notice)
+        bot.call_action.assert_any_await(
+            action="send_group_msg",
+            group_id=int(GROUP),
+            message=[{"type": "at", "data": {"qq": "all"}}, {"type": "text", "data": {"text": " "}}, {"type": "text", "data": {"text": "今晚十点维护"}}],
+        )
+        bot.call_action.assert_any_await(
+            action="_send_group_notice",
+            group_id=int(GROUP),
+            content="今晚十点维护",
+            pinned=1,
+        )
+        # 同轮再次调用 mention_qq_group_all 或 send_qq_group_notice -> 拦截防重复刷屏
+        res_at_dup = await plugin.mention_qq_group_all(ev_combo_admin, message="重复通知")
+        res_notice_dup = await plugin.send_qq_group_notice(ev_combo_admin, content="重复公告")
+        self.assertIn("艾特过全体成员", res_at_dup)
+        self.assertIn("发布过群公告", res_notice_dup)
+        self.assertEqual(
+            len([c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"]), 1
+        )
+
+        # 3. 本群群主允许艾特全体，且当剩余次数为 0 或无权限时提前如实拦截不瞎发
+        bot.call_action.reset_mock()
+        remain_state.update({"can_at_all": False, "remain_at_all_count_for_group": 0, "remain_at_all_count_for_uin": 0})
+        ev_gowner = make_group_event([Plain("艾特全体")], sender="100000099", role="owner", bot=bot)
+        res_no_quota = await plugin.mention_qq_group_all(ev_gowner, message="通知")
+        self.assertEqual(ev_gowner.get_extra(ADMIN_RESULT_KEY), ("mention_all", "failed"))
+        self.assertIn("次数已用完", res_no_quota)
+        self.assertEqual(
+            [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"], []
+        )
+
+        # 4. 固定主人同轮跨工具防双发锁：先 mention_qq_group_all，再尝试 send_qq_group_message(at_target_qq='all') -> 第二次被拦
+        bot.call_action.reset_mock()
+        remain_state.update({"can_at_all": True, "remain_at_all_count_for_group": 5, "remain_at_all_count_for_uin": 5})
+        ev_owner_combo = make_group_event([Plain("艾特全体并撤回禁言两人")], sender=OWNER, role="member", bot=bot)
+        res_o_at = await plugin.mention_qq_group_all(ev_owner_combo, message="主人通知")
+        self.assertIn("真实艾特全体成员", res_o_at)
+        res_o_dup_all = await plugin.send_qq_group_message(ev_owner_combo, group_id=GROUP, message="再发一遍", at_target_qq="all")
+        self.assertIn("艾特过全体成员", res_o_dup_all)
+        self.assertEqual(
+            len([c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_group_msg"]), 1
+        )
+
+        # 5. 同轮组合：撤回 TARGET + 禁言 TARGET + 禁言 target_b（不同人均可执行，同人重复禁言被拦）
+        res_rc = await plugin.recall_qq_message(ev_owner_combo, target_name="小捣蛋A", count=1)
+        res_b1 = await plugin.ban_qq_member(ev_owner_combo, target_name="小捣蛋A", duration_seconds=600)
+        res_b2 = await plugin.ban_qq_member(ev_owner_combo, target_name="小捣蛋B", duration_seconds=300)
+        res_b1_dup = await plugin.ban_qq_member(ev_owner_combo, target_name="小捣蛋A", duration_seconds=600)
+        self.assertIn("已成功撤回", res_rc)
+        self.assertIn("禁言 10分钟", res_b1)
+        self.assertIn("禁言 5分钟", res_b2)
+        self.assertIn("切勿重复调用", res_b1_dup)
+        ban_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"]
+        self.assertEqual(len(ban_calls), 2)
+        bot.call_action.assert_any_await(action="delete_msg", message_id=9901)
+        await plugin.group_admin.close()
 
 
 if __name__ == "__main__":

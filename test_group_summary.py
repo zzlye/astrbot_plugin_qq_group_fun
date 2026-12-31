@@ -340,19 +340,18 @@ class GroupSummaryFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ev_member.get_extra(ADMIN_RESULT_KEY), ("summary", "permission_denied"))
         summary_provider.text_chat.assert_not_awaited()
 
-        # 2. 群管理员触发 card 模式：DeepSeek 总结 -> 发日报长图 -> 主模型只收简短摘要并点评 1 句 -> 结束循环
+        # 2. 群管理员触发 card 模式：DeepSeek 总结 -> 发日报长图 -> 返回极短摘要文本给主模型自然点评（不带原始聊天记录）
         ev_admin = make_group_event([Plain("总结下刚才聊了啥")], sender=ADMIN, role="admin", bot=bot, with_send=True)
         ev_admin.chain_result = lambda segs: SimpleNamespace(chain=list(segs))
         res = await plugin.summarize_qq_group_chat(ev_admin, count=50)
-        self.assertIsNone(res)
+        self.assertIsInstance(res, str)
         self.assertEqual(ev_admin.get_extra(ADMIN_RESULT_KEY), ("summary", "success"))
         summary_provider.text_chat.assert_awaited_once()
-        # 验证主模型收到的只是极短摘要，不包含原始群历史
-        main_prompt = main_provider.text_chat.await_args.kwargs["prompt"]
-        self.assertIn("今晚副本开黑日报", main_prompt)
-        self.assertNotIn("顺便聊聊新版本更新内容", main_prompt)
-        # 一共发了 2 次：第 1 次是日报长图，第 2 次是主模型自然点评
-        self.assertEqual(ev_admin.send.await_count, 2)
+        # 验证返回给主模型的只是极短摘要，不包含原始群历史
+        self.assertIn("今晚副本开黑日报", res)
+        self.assertNotIn("顺便聊聊新版本更新内容", res)
+        # 日报长图由插件直接发出 1 次，后续自然点评由主模型统一生成
+        self.assertEqual(ev_admin.send.await_count, 1)
         first_chain = ev_admin.send.await_args_list[0].args[0].chain
         self.assertTrue(any(isinstance(s, Image) for s in first_chain))
         self.assertEqual(ev_admin.get_extra("_qqfun_summary_output")["mode"], "card")

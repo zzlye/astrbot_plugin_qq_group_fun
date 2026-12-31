@@ -23,6 +23,7 @@ from .group_admin import (
     DELIVERED_REPLY_KEY,
     GET_NOTICE_TOOL,
     KICK_TOOL,
+    MENTION_ALL_TOOL,
     POKE_TOOL,
     PRIVATE_OWNER_CONTROL_KEY,
     QUERY_MEMBER_TOOL,
@@ -36,9 +37,11 @@ from .group_admin import (
     WHOLE_BAN_TOOL,
     GroupAdminService,
     admin_group_allowed,
+    check_turn_op_guard,
     compose_natural_action_reply,
     deliver_action_reply,
     extract_action_error_text,
+    mark_turn_op_done,
     normalize_qq_list,
     normalize_word_list,
 )
@@ -987,6 +990,14 @@ class QQGroupFunPlugin(Star):
                 "给其他群友点赞要听主人的安排呢，我可以给你自己点赞哦。",
             )
 
+        op_key = ("like", target)
+        guard = check_turn_op_guard(event, op_key)
+        if guard == "duplicate":
+            logger.warning("[Q群趣味插件] 拦截同轮对同一目标重复点赞：target=%s", target)
+            return "duplicate", "本轮已经给该目标处理过点赞了，切勿重复提交点赞。"
+        if guard == "turn_limit":
+            return "turn_limit", "本轮已达到单次消息最大操作次数上限，未继续提交点赞。"
+
         max_times = _bounded_int(self.config.get("like_max_times", 20), 1, 50, 20)
         default_times = _bounded_int(
             self.config.get("like_times", 1), 1, max_times, 1
@@ -996,7 +1007,7 @@ class QQGroupFunPlugin(Star):
         )
         cooldown = _bounded_int(self.config.get("like_cooldown_seconds", 20), 1, 3600, 20)
         now = time.monotonic()
-        key = (str(event.get_group_id() or "private"), sender)
+        key = (str(event.get_group_id() or "private"), sender, target)
         previous = self._like_cooldowns.get(key, 0)
         if now - previous < cooldown:
             return _record(
@@ -1006,6 +1017,7 @@ class QQGroupFunPlugin(Star):
             )
         self._like_cooldowns[key] = now
         self._prune_cooldowns(now, cooldown)
+        mark_turn_op_done(event, op_key)
 
         bot = getattr(event, "bot", None)
         if bot is None:
@@ -1087,25 +1099,18 @@ class QQGroupFunPlugin(Star):
         times: int = 0,
         target_name: str = "",
         group_id: str = "",
-    ) -> str | None:
-        """给 QQ 主页点赞；主人可给其他群友点赞（支持群内免 @ 找人，也支持私聊远程指定群名/群号或 QQ 号点赞），其他人只可给自己点赞。
+    ) -> str:
+        """给 QQ 主页点赞；主人可给其他群友点赞（支持群内免 @ 找人、跨群指定群名/群号及单轮多操作协同），其他人只可给自己点赞。
 
         Args:
             target_qq(string): “self”代表当前真实发言者；给其他人点赞时可传对方 QQ 号，也可直接传对方的群昵称或群名片。
             times(int): 点赞数量；用户未说明时传0并使用插件默认值，插件单次上限可配置，最高50。
             target_name(string): 可选；当用户只提到对方昵称/群名片或结合上下文指代某人且未 @ 时，可填对方群昵称或群名片，由程序自动核对匹配。
-            group_id(string): 可选；固定主人在私聊按昵称给某群成员点赞时可传目标群名关键词或群号，群聊内留空即可。
+            group_id(string): 可选；固定主人在私聊或群聊跨群按昵称给某群成员点赞时可传目标群名关键词或群号，当前群留空即可。
         """
-        if event.get_extra(LIKE_ATTEMPT_KEY, False):
-            # 同一条消息绝不重复调用点赞接口；若尚未发出自然回复则补发一次兜底后结束循环。
-            logger.warning("[Q群趣味插件] 拦截同轮重复调用点赞工具并结束循环")
-            if not event.get_extra(DELIVERED_REPLY_KEY):
-                fallback = (
-                    event.get_extra(LIKE_FALLBACK_KEY)
-                    or "刚才已经处理过这次点赞啦，实际到账看主页就行～"
-                )
-                await deliver_action_reply(event, fallback)
-            return None
+        if event.get_extra(PRE_EXECUTED_LIKE_KEY, False):
+            logger.warning("[Q群趣味插件] 拦截预执行点赞后的重复调用")
+            return "本轮点赞已由程序提前执行完毕，切勿重复提交点赞，请直接自然回复。"
 
         status, summary = await self._perform_like(
             event,
@@ -1114,41 +1119,19 @@ class QQGroupFunPlugin(Star):
             target_name=target_name,
             group_id=group_id,
         )
-        fallback = (
-            event.get_extra(LIKE_FALLBACK_KEY)
-            or "刚才已经处理过这次点赞啦，实际到账看主页就行～"
+        if status == "duplicate":
+            return summary
+        if status == "success":
+            return (
+                f"{summary}（本项点赞已完成，切勿对同一对象重复调用；"
+                "如果本轮用户还要求了其他操作请继续执行，全部完成后再统一用平时人设简短自然回复；"
+                "切勿编造“次数用完/已达上限”等未发生的状态。）"
+            )
+        return (
+            f"{summary}（本项点赞未成功，切勿假称已点上；"
+            "只有当上方明确写了“已达上限”时才能说今日上限，不要凭空编造原因；"
+            "如本轮还有其他操作可继续执行，全部完成后再统一如实自然回复。）"
         )
-        owner_qq = self.config.get("owner_qq", "")
-        identity = identify(event, owner_qq, recognize_roles=True)
-        admin = self._get_group_admin()
-        gid = normalize_qq(event.get_group_id())
-        recent_ctx = self._recent_group_context(event) or admin.format_recent_messages(gid)
-        face_on = bool(self.config.get("qq_face_enabled", True))
-        face_max = _bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
-        reply = await compose_natural_action_reply(
-            getattr(self, "context", None),
-            event,
-            action_summary=summary,
-            fallback=fallback,
-            identity=identity,
-            owner_qq=owner_qq,
-            recent_context=recent_ctx,
-            extra_rule=(
-                "只有当本次实际执行结果明确写了“已达上限”时才能说今天点赞次数满额；"
-                "不要凭空说次数用完、步数用完或没来得及。"
-            ),
-            known_names=admin._known_names,
-            timeout_seconds=_bounded_int(
-                self.config.get("active_reply_timeout_seconds", 20), 5, 60, 25
-            ),
-            qq_face_enabled=face_on,
-            qq_face_max=face_max,
-        )
-        reply, _ = _remove_unverified_like_claims(reply, status)
-        await deliver_action_reply(
-            event, reply, qq_face_enabled=face_on, qq_face_max=face_max
-        )
-        return None
 
     @filter.llm_tool(name=BAN_TOOL)
     async def ban_qq_member(
@@ -1295,8 +1278,8 @@ class QQGroupFunPlugin(Star):
         content: str = "",
         pinned: bool = False,
         group_id: str = "",
-    ) -> str | None:
-        """在 QQ 群发布新群公告（强制身份核验：群内限主人/群主/管理，私聊远程限固定主人；发布后自然回复）。
+    ) -> str:
+        """在 QQ 群发布新群公告（强制身份核验：群内限主人/群主/管理，私聊远程限固定主人；可与 mention_qq_group_all 等工具在同轮组合执行）。
 
         Args:
             content(string): 要发布的群公告正文内容（不能为空）。
@@ -1305,6 +1288,23 @@ class QQGroupFunPlugin(Star):
         """
         return await self._get_group_admin().execute_send_group_notice(
             event, content=content, pinned=pinned, group_id=group_id
+        )
+
+    @filter.llm_tool(name=MENTION_ALL_TOOL)
+    async def mention_qq_group_all(
+        self,
+        event: AstrMessageEvent,
+        message: str = "",
+        group_id: str = "",
+    ) -> str:
+        """在 QQ 群里发送真正的 @全体成员 通知消息（强制身份核验：群内限固定主人、本群群主和群管理员，私聊远程限固定主人；自动核验机器人权限与当日剩余次数，可与 send_qq_group_notice 等工具同轮组合执行）。
+
+        Args:
+            message(string): 在 @全体成员 后附带发送的通知正文内容（支持 [QQ表情:名称]）；如果用户说“艾特全体并把下面这段话也发群公告”，请把通知正文完整填入这里，并同时调用 send_qq_group_notice。
+            group_id(string): 可选；固定主人在私聊远程指定群艾特全体时填入目标 QQ 群号或群名关键词，群聊内留空即可。
+        """
+        return await self._get_group_admin().execute_mention_all(
+            event, message=message, group_id=group_id
         )
 
     @filter.llm_tool(name=SUMMARY_TOOL)
@@ -1380,7 +1380,7 @@ class QQGroupFunPlugin(Star):
         Args:
             group_id(string): 目标 QQ 群号或群名关键词（例如“游戏群”“技术群”）；在私聊中必须填写目标群。
             message(string): 要发送到目标群里的消息正文（结合群内最新上下文按当前自然人设口吻写好针对性回复，可自然附带 QQ 表情标签）。
-            at_target_qq(string): 可选；要在群里真正 @ 的成员 QQ 号或群昵称，不需要艾特人时留空（严禁填 all）。
+            at_target_qq(string): 可选；要在群里真正 @ 的成员 QQ 号或群昵称，不需要艾特人时留空；仅当固定主人明确要求 @全体成员 且未调用 mention_qq_group_all 时可传 "all"。
             at_target_name(string): 可选；要在群里真正 @ 的成员群昵称或 QQ 昵称，由程序自动定位该群成员生成真实 @。
             also_poke(boolean): 可选；如果主人同时要求戳一下对方再说话则传 true，默认 false。
             reply_message_id(string): 可选；如果要引用回复目标群里的具体某条消息，填入 read_qq_group_messages 返回的对应 msg_id。
@@ -1779,7 +1779,7 @@ class QQGroupFunPlugin(Star):
             and (
                 (_group_allowed(event, self.config) if gid else is_private_owner_remote)
             )
-            and not event.get_extra(LIKE_ATTEMPT_KEY, False)
+            and not event.get_extra(PRE_EXECUTED_LIKE_KEY, False)
         )
         admin_available = (
             self.config.get("group_admin_enabled", True)
@@ -1950,13 +1950,15 @@ class QQGroupFunPlugin(Star):
             admin_marker = "_qqfun_group_admin_hint_added"
             if not getattr(request, admin_marker, False):
                 request.system_prompt = (request.system_prompt or "") + (
-                    "\nQQ 群管理规则：只有当用户明确要求禁言、解禁、开启/解除全员禁言、撤回消息、踢人、修改成员群昵称或发布新群公告时，才调用对应的"
-                    " ban_qq_member / set_qq_group_whole_ban / recall_qq_message / kick_qq_member / set_qq_group_card / send_qq_group_notice 工具；普通玩笑或吐槽不要随意执行。"
+                    "\nQQ 群管理规则：只有当用户明确要求禁言、解禁、开启/解除全员禁言、撤回消息、踢人、修改成员群昵称、发布新群公告或真正 @全体成员 时，才调用对应的"
+                    " ban_qq_member / set_qq_group_whole_ban / recall_qq_message / kick_qq_member / set_qq_group_card / send_qq_group_notice / mention_qq_group_all 工具；普通玩笑或吐槽不要随意执行。"
+                    "支持单轮多操作协同执行：当授权用户在一句话里同时要求多项操作（例如“艾特全体成员并把下面这段话也发群公告”“先把他撤回再禁言10分钟”“发置顶公告并开全员禁言”“把A和B都禁言”等），"
+                    "请按需依次或并行调用对应的多个工具，等全部操作都执行完毕后再统一用平时人设口吻简短汇报全部真实结果！"
                     "不需要用户必须 @ 或引用：你可以直接结合聊天上下文、AstrBot 群聊记录与近期群友参考，"
                     "把识别到的目标 QQ 号或群昵称/群名片填入 target_qq 或 target_name，"
                     "程序会自动核对群成员列表与重名歧义并执行权限与目标保护检查"
-                    "（踢人仅限固定主人；开启/解除全员禁言仅限固定主人或本群群主；禁言/解禁/撤回/改群昵称/发群公告仅限主人、群主和管理员；禁止禁言或踢出主人、群主、管理员或自己；撤回机器人自己刚发的消息传 target_qq='bot'）。"
-                    "每种群管工具在一轮消息中最多调用一次，不要在没调用或失败时声称已经执行。"
+                    "（踢人仅限固定主人；开启/解除全员禁言仅限固定主人或本群群主；禁言/解禁/撤回/改群昵称/发群公告/艾特全体成员仅限主人、群主和管理员；禁止禁言或踢出主人、群主、管理员或自己；撤回机器人自己刚发的消息传 target_qq='bot'）。"
+                    "同一目标的同一操作不要重复调用（如已在同群调用 mention_qq_group_all 则不要再调 send_qq_group_message 传 all），不要在没调用或失败时声称已经执行。"
                 )
                 setattr(request, admin_marker, True)
         elif self_recall_only and request.func_tool.get_tool(RECALL_TOOL):
@@ -2083,7 +2085,7 @@ class QQGroupFunPlugin(Star):
                     "1. 你拥有跨群直接查看目标 QQ 群完整聊天记录与最新图片画面的能力！当固定主人问“某群最近在聊啥 / 某某刚才回了什么 / 他发了什么图 / 你能看到他的什么 / 去群里回复一下他 / 继续接话”时，"
                     "必须调用只读工具 read_qq_group_messages（count 传 0 即可自动完整读取 AstrBot 配置的上下文条数并自动附带最新图片），严禁对主人说“看不到他的聊天内容”，也严禁拿 summarize_qq_group_chat（群聊日报）来代替查看聊天上下文！"
                     "2. 看清群内最新上下文和图片画面后，如需在群里发消息、接话、传话或艾特回复某人，立即调用 send_qq_group_message"
-                    "（填入 group_id、结合最新上下文写出的针对性 message，以及可选 reply_message_id 引用原消息与 at_target_qq/at_target_name 真实艾特对方，不要只用戳一戳代替说话）。"
+                    "（填入 group_id、结合最新上下文写出的针对性 message，以及可选 reply_message_id 引用原消息与 at_target_qq/at_target_name 真实艾特对方，不要只用戳一戳代替说话；仅当固定主人明确要求在群里 @全体成员 时才传 at_target_qq='all'，若本群已调用 mention_qq_group_all 则勿重复发送）。"
                     "3. 当固定主人让你给某个 QQ 号或群友发私信（如“给 123456 私信问他……”）时，直接调用 send_qq_private_message"
                     "（不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗/看看和某某的私聊记录/他私信撤回了什么”时调用 read_qq_private_messages 查看（会自动合并展示对方已撤回的私信原内容与图片，也可调用 query_qq_recalled_messages 且留空或传 group_id='私聊' 专查私聊撤回）。"
                 )
@@ -2121,7 +2123,7 @@ class QQGroupFunPlugin(Star):
             if not getattr(request, pr_marker, False):
                 request.system_prompt = (request.system_prompt or "") + (
                     "\nQQ 主人私聊远程遥控规则：当前为固定主人私聊会话，你可以跨群调用所有已启用的查询与群管工具"
-                    "（读取群最新原始聊天记录与最新图片 read_qq_group_messages、跨群发消息与引用艾特回复 send_qq_group_message、查撤回记录、查成员/全群名单、查群公告、生成群聊日报并直接私发给主人、看群头像或群友头像，以及远程禁言/解禁、撤回、踢人、改群昵称、发群公告、全员禁言、点赞、戳一戳）。"
+                    "（读取群最新原始聊天记录与最新图片 read_qq_group_messages、跨群发消息与引用艾特回复 send_qq_group_message、查撤回记录、查成员/全群名单、查群公告、生成群聊日报并直接私发给主人、看群头像或群友头像，以及远程禁言/解禁、撤回、踢人、改群昵称、发群公告、艾特全体成员、全员禁言、点赞、戳一戳；支持一轮指令组合执行多项操作）。"
                     "注意区分：要看群里刚聊了啥或去回复别人时必须先调 read_qq_group_messages，只有主人明确要求“总结/出日报/爬楼总结”时才调 summarize_qq_group_chat。"
                     "调用任何群工具时，请把主人提到的群号或群名关键词填入 group_id 参数（参考下方已加群列表，尽量直接填准确群号；查撤回仍仅限标有[已开撤回留存]的群）。"
                 )

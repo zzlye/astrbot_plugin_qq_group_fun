@@ -501,11 +501,17 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn({"type": "face", "data": {"id": 21}}, sent_segs)
             self.assertTrue(any(s.get("type") == "text" and "才不是真人啦" in s.get("data", {}).get("text", "") for s in sent_segs))
 
-            # 禁止借跨群发消息艾特全体成员
-            ev_at_all = make_private_event("小助手去游戏群艾特全体", sender=OWNER, bot=bot)
+            # 固定主人通过跨群发消息显式 @全体成员 -> 真实发送 qq='all'，并支持同轮再发群公告组合执行
+            ev_at_all = make_private_event("小助手去游戏群艾特全体并同时发群公告", sender=OWNER, bot=bot)
             await plugin.gate_private_chat(ev_at_all)
-            await plugin.send_qq_group_message(ev_at_all, group_id="游戏群", message="测试", at_target_qq="all")
-            self.assertEqual(ev_at_all.get_extra(ADMIN_RESULT_KEY), ("send_group_msg", "protected_target"))
+            res_at_all = await plugin.send_qq_group_message(ev_at_all, group_id="游戏群", message="今晚集合", at_target_qq="all")
+            self.assertEqual(ev_at_all.get_extra(ADMIN_RESULT_KEY), ("send_group_msg", "success"))
+            self.assertIn("全体成员", res_at_all)
+            res_combo_n = await plugin.send_qq_group_notice(ev_at_all, content="今晚集合", group_id="游戏群")
+            self.assertIn("发布新群公告", res_combo_n)
+            # 同轮同群再调用 mention_qq_group_all 被跨工具防重锁拦截
+            res_dup_ma = await plugin.mention_qq_group_all(ev_at_all, message="重复全体", group_id="游戏群")
+            self.assertIn("艾特过全体成员", res_dup_ma)
 
             ev_kick = make_private_event("小助手把大本营群的小捣蛋踢了", sender=OWNER, bot=bot)
             await plugin.gate_private_chat(ev_kick)
@@ -518,12 +524,13 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             await plugin.like_qq_homepage(ev_like, target_name="小捣蛋", times=5, group_id="大本营群")
             bot.call_action.assert_any_await(action="send_like", user_id=int(TARGET), times=5)
 
-            # 6. 私聊远程拉取群聊总结 -> 总结直接发到主人私聊窗口（ev_sum.send），绝不发到群里
+            # 6. 私聊远程拉取群聊总结 -> 总结直接发到主人私聊窗口（ev_sum.send），并返回摘要文本供主模型点评
             ev_sum = make_private_event("小助手总结下大本营群今天聊了啥", sender=OWNER, bot=bot)
             await plugin.gate_private_chat(ev_sum)
-            await plugin.summarize_qq_group_chat(ev_sum, group_id="大本营群")
+            res_sum = await plugin.summarize_qq_group_chat(ev_sum, group_id="大本营群")
+            self.assertIsInstance(res_sum, str)
             self.assertEqual(ev_sum.get_extra(ADMIN_RESULT_KEY), ("summary", "success"))
-            self.assertGreaterEqual(ev_sum.send.await_count, 2)  # 日报正文 + 点评
+            self.assertEqual(ev_sum.send.await_count, 1)  # 日报正文发到私聊，点评由主模型统一返回
 
             # 7. 私聊远程看群头像并要求发原图 -> 发到主人私聊，绝不发到目标群里
             bot.call_action.reset_mock()

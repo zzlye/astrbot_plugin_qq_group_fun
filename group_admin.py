@@ -73,6 +73,7 @@ KICK_TOOL = "kick_qq_member"
 SET_CARD_TOOL = "set_qq_group_card"
 GET_NOTICE_TOOL = "get_qq_group_notice"
 SEND_NOTICE_TOOL = "send_qq_group_notice"
+MENTION_ALL_TOOL = "mention_qq_group_all"
 QUERY_MEMBER_TOOL = "query_qq_member"
 POKE_TOOL = "poke_qq_member"
 AVATAR_TOOL = "get_qq_avatar"
@@ -87,12 +88,15 @@ ADMIN_TOOLS = (
     KICK_TOOL,
     SET_CARD_TOOL,
     SEND_NOTICE_TOOL,
+    MENTION_ALL_TOOL,
 )
 
 ADMIN_ATTEMPT_PREFIX = "_qqfun_admin_attempted_"
 ADMIN_FALLBACK_PREFIX = "_qqfun_admin_fallback_"
 ADMIN_RESULT_KEY = "_qqfun_admin_last_result"
 DELIVERED_REPLY_KEY = "_qqfun_delivered_reply"
+EXECUTED_OPS_KEY = "_qqfun_executed_ops"
+MAX_WRITE_OPS_PER_TURN = 8
 
 
 async def load_default_persona_prompt(context, umo: str) -> str:
@@ -469,7 +473,7 @@ async def resolve_verified_identity(event, owner_qq: str) -> Identity:
 def has_operator_permission(
     identity: Identity, action: str, *, allow_private_owner: bool = False
 ) -> bool:
-    """按分层权限核验操作人资格：踢人仅固定主人，禁言/解禁/撤回/改群昵称/发群公告允许主人+群主+管理员；私聊遥控严格限固定主人。"""
+    """按分层权限核验操作人资格：踢人仅固定主人，全员禁言限主人+群主，禁言/解禁/撤回/改群昵称/发群公告/艾特全体允许主人+群主+管理员；私聊遥控严格限固定主人。"""
     if not identity.verified:
         return False
     if allow_private_owner and identity.scene == "private":
@@ -480,17 +484,107 @@ def has_operator_permission(
             "recall",
             "set_card",
             "send_notice",
+            "at_all",
             "whole_ban",
         )
     if identity.scene != "group":
         return False
     if action == "kick":
         return identity.is_owner
-    if action in ("ban", "unban", "recall", "set_card", "send_notice"):
+    if action in ("ban", "unban", "recall", "set_card", "send_notice", "at_all"):
         return identity.is_owner or identity.group_role in ("owner", "admin")
     if action == "whole_ban":
         return identity.is_owner or identity.group_role == "owner"
     return False
+
+
+def get_executed_ops(event) -> set:
+    """读取本轮消息已记录的写操作集合，供单轮多操作协同与细粒度同目标防重使用。"""
+    ops = event.get_extra(EXECUTED_OPS_KEY)
+    if not isinstance(ops, set):
+        ops = set()
+        event.set_extra(EXECUTED_OPS_KEY, ops)
+    return ops
+
+
+def check_turn_op_guard(event, op_key: tuple) -> str:
+    """检查同目标操作是否在本轮已执行过或超过单轮安全操作上限；返回空字符串表示允许执行。"""
+    ops = get_executed_ops(event)
+    if op_key in ops:
+        return "duplicate"
+    if len(ops) >= MAX_WRITE_OPS_PER_TURN:
+        return "turn_limit"
+    return ""
+
+
+def mark_turn_op_done(event, op_key: tuple) -> None:
+    """记录本轮已完成（或已尝试）的某项具体目标写操作，防止同目标重复执行。"""
+    ops = get_executed_ops(event)
+    ops.add(op_key)
+
+
+async def check_group_at_all_remain(bot, group_id: str) -> tuple[bool, str, int | None, int | None]:
+    """发 @全体成员 前调用 NapCat/OneBot `get_group_at_all_remain` 核验机器人权限与当日剩余次数。
+
+    Returns:
+        (allowed, reason, remain_for_group, remain_for_self)
+    """
+    gid = normalize_qq(group_id)
+    if bot is None or not gid:
+        return True, "", None, None
+    try:
+        raw = await asyncio.wait_for(
+            bot.call_action(action="get_group_at_all_remain", group_id=int(gid)),
+            timeout=3.0,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug("[Q群趣味插件] 查询群艾特全体剩余次数失败（继续尝试发送）：%s", type(error).__name__)
+        return True, "", None, None
+
+    if not isinstance(raw, dict):
+        return True, "", None, None
+    if raw.get("status") == "failed" or (raw.get("retcode") is not None and raw.get("retcode") != 0):
+        # 协议端未实现或返回一般错误时不提前阻断，交给 send_group_msg 给出最终结果。
+        return True, "", None, None
+
+    data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+    if not isinstance(data, dict):
+        return True, "", None, None
+    can_at_all = data.get("can_at_all")
+    rem_group = data.get("remain_at_all_count_for_group")
+    rem_self = data.get("remain_at_all_count_for_uin")
+    if rem_self is None:
+        rem_self = data.get("remain_at_all_count_for_self")
+    try:
+        rem_group_int = int(rem_group) if rem_group is not None else None
+    except (TypeError, ValueError):
+        rem_group_int = None
+    try:
+        rem_self_int = int(rem_self) if rem_self is not None else None
+    except (TypeError, ValueError):
+        rem_self_int = None
+
+    if can_at_all is False:
+        if rem_group_int == 0 or rem_self_int == 0:
+            return (
+                False,
+                f"该群今日 @全体成员 次数已用完（群剩余 {rem_group_int if rem_group_int is not None else 0} 次 / 机器人剩余 {rem_self_int if rem_self_int is not None else 0} 次）",
+                rem_group_int,
+                rem_self_int,
+            )
+        return (
+            False,
+            "机器人目前在该群没有 @全体成员 权限（需要是群主或管理员）或今日权限受限",
+            rem_group_int,
+            rem_self_int,
+        )
+    if rem_group_int is not None and rem_group_int <= 0:
+        return False, "该群今日 @全体成员 群总额度已用完（剩余 0 次）", rem_group_int, rem_self_int
+    if rem_self_int is not None and rem_self_int <= 0:
+        return False, "机器人今日在该群的 @全体成员 个人额度已用完（剩余 0 次）", rem_group_int, rem_self_int
+    return True, "", rem_group_int, rem_self_int
 
 
 async def query_member_info(bot, group_id: str, user_id: str) -> tuple[bool, str, str]:
@@ -3122,25 +3216,9 @@ class GroupAdminService:
         content: str = "",
         pinned: bool = False,
         group_id: str = "",
-    ) -> str | None:
-        """发布新群公告（强制身份核验：群内限主人/群主/管理，私聊遥控限固定主人；完成后自然回复）。"""
+    ) -> str:
+        """发布新群公告（强制身份核验：群内限主人/群主/管理，私聊遥控限固定主人；支持与 @全体成员 等多操作协同）。"""
         action_key = "send_notice"
-        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
-            logger.warning("[Q群趣味插件] 拦截同轮重复调用发群公告工具并结束循环")
-            if not event.get_extra(DELIVERED_REPLY_KEY):
-                fallback = (
-                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
-                    or "刚才已经处理过这次群公告发布啦。"
-                )
-                await deliver_action_reply(
-                    event,
-                    fallback,
-                    qq_face_enabled=bool(self.config.get("qq_face_enabled", True)),
-                    qq_face_max=bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2),
-                )
-            return None
-
-        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
         owner_qq = self.config.get("owner_qq", "")
         if not self.config.get("group_admin_enabled", True):
             return await self._finish_admin(
@@ -3171,6 +3249,14 @@ class GroupAdminService:
                 identity=identity,
             )
 
+        op_key = (action_key, gid)
+        guard = check_turn_op_guard(event, op_key)
+        if guard == "duplicate":
+            logger.warning("[Q群趣味插件] 拦截同轮同群重复调用发群公告工具：group=%s", gid)
+            return f"本轮已经在{group_label}发布过群公告了，切勿重复发布。"
+        if guard == "turn_limit":
+            return "本轮已达到单次消息最大操作次数上限，为防误操作未继续发布群公告。"
+
         bot = getattr(event, "bot", None)
         if bot is None:
             return await self._finish_admin(
@@ -3189,11 +3275,20 @@ class GroupAdminService:
                 identity=identity,
             )
 
+        mark_turn_op_done(event, op_key)
         kwargs = {"group_id": int(gid), "content": clean_content}
         if pinned:
             kwargs["pinned"] = 1
         try:
-            await bot.call_action(action="_send_group_notice", **kwargs)
+            res = await asyncio.wait_for(
+                bot.call_action(action="_send_group_notice", **kwargs),
+                timeout=10.0,
+            )
+            if isinstance(res, dict) and (
+                res.get("status") == "failed"
+                or (res.get("retcode") is not None and res.get("retcode") != 0)
+            ):
+                raise RuntimeError(extract_action_error_text(res) or "接口返回失败")
             # 发布成功后立即失效本群公告缓存，确保下次查公告立即可见。
             self._notice_cache.pop(gid, None)
             logger.info(
@@ -3226,6 +3321,133 @@ class GroupAdminService:
             identity=identity,
         )
 
+    async def execute_mention_all(
+        self,
+        event,
+        message: str = "",
+        group_id: str = "",
+    ) -> str:
+        """在 QQ 群里真正 @全体成员 并附带发送通知内容（群内限固定主人/群主/管理员，私聊远程限固定主人；支持多操作协同）。"""
+        action_key = "mention_all"
+        owner_qq = self.config.get("owner_qq", "")
+        if not self.config.get("group_admin_enabled", True):
+            return await self._finish_admin(
+                event, action_key, "disabled",
+                "群管理功能当前已关闭，没有执行艾特全体成员。",
+                "群管理功能现在关着呢，暂时没法艾特全体成员哦。",
+            )
+        if event.get_platform_name() != "aiocqhttp":
+            return await self._finish_admin(
+                event, action_key, "group_denied",
+                "当前不是 QQ 平台，无法艾特全体成员。",
+                "目前只在 QQ 上支持艾特全体成员哦。",
+            )
+
+        identity = await resolve_verified_identity(event, owner_qq)
+        ok, gid, group_label, is_remote, err_st, err_sum, err_fb = await self._resolve_operation_group(
+            event, identity, group_id, group_whitelist_mode="admin"
+        )
+        if not ok:
+            return await self._finish_admin(
+                event, action_key, err_st, err_sum, err_fb, identity=identity
+            )
+        if not has_operator_permission(identity, "at_all", allow_private_owner=is_remote):
+            return await self._finish_admin(
+                event, action_key, "permission_denied",
+                "艾特全体成员仅限固定主人、本群群主或群管理员操作，当前发言者无权触发，因此已拒绝执行。",
+                "艾特全体成员只能听主人、群主或管理员的安排哦，普通群友不能触发呢。",
+                identity=identity,
+            )
+
+        op_key = (action_key, gid)
+        guard = check_turn_op_guard(event, op_key)
+        if guard == "duplicate":
+            logger.warning("[Q群趣味插件] 拦截同轮同群重复艾特全体成员：group=%s", gid)
+            return f"本轮已经在{group_label}艾特过全体成员了，切勿重复打扰群友。"
+        if guard == "turn_limit":
+            return "本轮已达到单次消息最大操作次数上限，为防误操作未继续艾特全体成员。"
+
+        bot = getattr(event, "bot", None)
+        if bot is None:
+            return await self._finish_admin(
+                event, action_key, "offline",
+                "QQ 连接暂时不在，未能艾特全体成员。",
+                "QQ 连接刚才不在，没能发出去呢。",
+                identity=identity,
+            )
+
+        allowed_at_all, deny_reason, rem_group, rem_self = await check_group_at_all_remain(bot, gid)
+        if not allowed_at_all:
+            return await self._finish_admin(
+                event, action_key, "failed",
+                f"无法在{group_label}艾特全体成员（原因：{deny_reason}），消息未发出。",
+                f"没法在{group_label}艾特全体成员呢（{deny_reason}）。",
+                identity=identity,
+            )
+
+        raw_msg = str(message or "").strip()[:1500]
+        outbound_segs: list[dict] = [{"type": "at", "data": {"qq": "all"}}]
+        if raw_msg:
+            outbound_segs.append({"type": "text", "data": {"text": " "}})
+            face_on = bool(self.config.get("qq_face_enabled", True))
+            face_max = bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
+            if face_on:
+                parsed_segs, _ = parse_qq_face_segments(raw_msg, max_faces=face_max)
+                msg_segs = segments_to_onebot_message(parsed_segs)
+                if isinstance(msg_segs, list) and msg_segs:
+                    outbound_segs.extend(msg_segs)
+                else:
+                    outbound_segs.append({"type": "text", "data": {"text": strip_qq_face_tags(raw_msg)}})
+            else:
+                outbound_segs.append({"type": "text", "data": {"text": strip_qq_face_tags(raw_msg)}})
+
+        mark_turn_op_done(event, op_key)
+        try:
+            res = await asyncio.wait_for(
+                bot.call_action(
+                    action="send_group_msg",
+                    group_id=int(gid),
+                    message=outbound_segs,
+                ),
+                timeout=10.0,
+            )
+            if isinstance(res, dict) and (
+                res.get("status") == "failed"
+                or (res.get("retcode") is not None and res.get("retcode") != 0)
+            ):
+                raise RuntimeError(extract_action_error_text(res) or "接口返回失败")
+            logger.info(
+                "[Q群趣味插件] 已真实艾特全体成员：group=%s len=%s operator=%s remote=%s",
+                gid,
+                len(raw_msg),
+                identity.sender_qq,
+                is_remote,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            detail = extract_action_error_text(error)
+            logger.warning("[Q群趣味插件] 艾特全体成员失败：group=%s err=%s", gid, detail or type(error).__name__)
+            return await self._finish_admin(
+                event, action_key, "failed",
+                f"尝试在{group_label}艾特全体成员失败（可能是机器人不是管理员、今日次数已用完或网络波动：{detail[:80] or '未知原因'}），消息未发出。",
+                f"在{group_label}艾特全体成员失败啦，检查下我在群里是不是管理员或者今天次数用完了吧。",
+                identity=identity,
+            )
+
+        preview = _sanitize_inline_text(strip_qq_face_tags(raw_msg) or raw_msg, 60)
+        where_note = f"在{group_label}" if is_remote else "在本群"
+        rem_note = ""
+        if rem_group is not None and rem_group > 0:
+            rem_note = f"（本群今日约剩 {max(0, rem_group - 1)} 次）"
+        content_note = f"并发送内容：「{preview}」" if preview else "（未附带额外正文）"
+        return await self._finish_admin(
+            event, action_key, "success",
+            f"已成功{where_note}真实艾特全体成员{content_note}{rem_note}。",
+            f"已经在{group_label}艾特全体成员通知大家啦～" if is_remote else "已经艾特全体成员通知大家啦～",
+            identity=identity,
+        )
+
     async def _get_summary_provider(self, umo: str):
         """群聊总结优先使用专用轻量模型（如 DeepSeek），绝不默认拿主模型读几百条原始记录。"""
         for key in ("summary_provider_id", "ad_patrol_provider_id", "active_reply_provider_id"):
@@ -3254,25 +3476,9 @@ class GroupAdminService:
         time_range: str = "",
         focus: str = "",
         group_id: str = "",
-    ) -> str | None:
-        """执行群聊总结（支持群内与固定主人私聊远程跨群拉取）：严格身份核验 -> 拉取历史 -> 轻量模型提炼 -> 按模式发出 -> 自然点评。"""
+    ) -> str:
+        """执行群聊总结（支持群内与固定主人私聊远程跨群拉取）：严格身份核验 -> 拉取历史 -> 轻量模型提炼 -> 按模式发出 -> 返回极短摘要由主模型自然点评。"""
         action_key = "summary"
-        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
-            logger.warning("[Q群趣味插件] 拦截同轮重复调用群聊总结工具并结束循环")
-            if not event.get_extra(DELIVERED_REPLY_KEY):
-                fallback = (
-                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
-                    or "刚才已经帮你总结过这批群聊记录啦。"
-                )
-                await deliver_action_reply(
-                    event,
-                    fallback,
-                    qq_face_enabled=bool(self.config.get("qq_face_enabled", True)),
-                    qq_face_max=bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2),
-                )
-            return None
-
-        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
         owner_qq = self.config.get("owner_qq", "")
         if not self.config.get("summary_enabled", True):
             return await self._finish_admin(
@@ -3295,6 +3501,15 @@ class GroupAdminService:
             return await self._finish_admin(
                 event, action_key, err_st, err_sum, err_fb, identity=identity
             )
+
+        op_key = (action_key, gid)
+        guard = check_turn_op_guard(event, op_key)
+        if guard == "duplicate":
+            logger.warning("[Q群趣味插件] 拦截同轮同群重复调用群聊总结工具：group=%s", gid)
+            return f"本轮已经帮你总结过{group_label}的群聊记录啦，请勿重复生成。"
+        if guard == "turn_limit":
+            return "本轮已达到单次消息最大操作次数上限，未继续生成群聊总结。"
+        mark_turn_op_done(event, op_key)
 
         perm_mode = str(self.config.get("summary_permission_mode", "admin") or "admin").strip().lower()
         if not has_summary_permission(identity, perm_mode):
@@ -3539,25 +3754,9 @@ class GroupAdminService:
 
     async def execute_whole_ban(
         self, event, enable: bool = True, group_id: str = ""
-    ) -> None:
-        """开启或解除 QQ 群全员禁言（群内限固定主人或本群群主，私聊远程限固定主人）。"""
+    ) -> str:
+        """开启或解除 QQ 群全员禁言（群内限固定主人或本群群主，私聊远程限固定主人；支持多操作协同）。"""
         action_key = "whole_ban"
-        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
-            logger.warning("[Q群趣味插件] 拦截同轮重复调用全员禁言工具并结束循环")
-            if not event.get_extra(DELIVERED_REPLY_KEY):
-                fallback = (
-                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
-                    or "刚才已经处理过全员禁言开关啦。"
-                )
-                await deliver_action_reply(
-                    event,
-                    fallback,
-                    qq_face_enabled=bool(self.config.get("qq_face_enabled", True)),
-                    qq_face_max=bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2),
-                )
-            return None
-
-        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
         owner_qq = self.config.get("owner_qq", "")
         if not self.config.get("group_admin_enabled", True):
             return await self._finish_admin(
@@ -3595,6 +3794,15 @@ class GroupAdminService:
                 "开关全员禁言只能听主人或者群主的安排哦，其他人暂时操作不了呢。",
                 identity=identity,
             )
+
+        op_key = (action_key, gid)
+        guard = check_turn_op_guard(event, op_key)
+        if guard == "duplicate":
+            logger.warning("[Q群趣味插件] 拦截同轮同群重复调用全员禁言工具：group=%s", gid)
+            return f"本轮已经操作过{group_label}的全员禁言开关了，切勿重复调用。"
+        if guard == "turn_limit":
+            return "本轮已达到单次消息最大操作次数上限，未继续操作全员禁言。"
+        mark_turn_op_done(event, op_key)
 
         bot = getattr(event, "bot", None)
         if bot is None:
@@ -3657,25 +3865,9 @@ class GroupAdminService:
 
     async def execute_poke_member(
         self, event, target_qq: str = "", target_name: str = "", group_id: str = ""
-    ) -> None:
-        """在 QQ 群里主动戳一戳指定成员（支持群内免 @ 与固定主人私聊远程指定群戳人）。"""
+    ) -> str:
+        """在 QQ 群里主动戳一戳指定成员（支持群内免 @、跨群及多操作协同）。"""
         action_key = "poke"
-        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
-            logger.warning("[Q群趣味插件] 拦截同轮重复调用戳一戳工具并结束循环")
-            if not event.get_extra(DELIVERED_REPLY_KEY):
-                fallback = (
-                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
-                    or "刚才已经戳过啦～"
-                )
-                await deliver_action_reply(
-                    event,
-                    fallback,
-                    qq_face_enabled=bool(self.config.get("qq_face_enabled", True)),
-                    qq_face_max=bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2),
-                )
-            return None
-
-        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
         owner_qq = self.config.get("owner_qq", "")
         if not self.config.get("poke_interaction_enabled", True):
             return await self._finish_admin(
@@ -3753,6 +3945,15 @@ class GroupAdminService:
                 identity=identity,
             )
 
+        op_key = (action_key, gid, target)
+        guard = check_turn_op_guard(event, op_key)
+        if guard == "duplicate":
+            logger.warning("[Q群趣味插件] 拦截同轮重复戳同一成员：group=%s target=%s", gid, target)
+            return f"本轮已经在{group_label}戳过 {target_display} 啦，不要重复戳。"
+        if guard == "turn_limit":
+            return "本轮已达到单次消息最大操作次数上限，未继续戳一戳。"
+        mark_turn_op_done(event, op_key)
+
         # 防刷屏冷却（固定主人主动指挥不受限制）。
         cooldown = bounded_int(self.config.get("poke_cooldown_seconds", 15), 3, 300, 15)
         now = time.monotonic()
@@ -3826,11 +4027,6 @@ class GroupAdminService:
             event.set_extra(ADMIN_RESULT_KEY, (action_key, status))
             return text
 
-        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
-            logger.warning("[Q群趣味插件] 拦截同轮重复调用跨群发消息工具")
-            return "本轮已经向目标群发送过这条消息了，请直接用平时口吻向主人简短汇报即可，不要重复发送。"
-
-        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
         owner_qq = self.config.get("owner_qq", "")
         if event.get_platform_name() != "aiocqhttp":
             return _ret("group_denied", "当前不是 QQ 平台，无法向 QQ 群发送消息。")
@@ -3865,16 +4061,33 @@ class GroupAdminService:
                 f"没有提供要发送到{group_label}的消息内容或艾特对象，因此尚未发送；请自然询问主人想在群里说什么。",
             )
 
-        # 安全护栏：严禁借此工具触发 @全体成员。
-        if raw_at_qq.lower() in {"all", "全体", "全体成员"} or raw_at_name.lower() in {"all", "全体", "全体成员"}:
-            return _ret(
-                "protected_target",
-                "为防误炸群聊，跨群传话不支持艾特全体成员，尚未发送；请指定具体群友或直接发普通消息。",
-            )
+        # 固定主人允许触发真正 @全体成员（与 mention_qq_group_all 共享同群防重锁与当日剩余次数校验）。
+        wants_at_all = (
+            raw_at_qq.lower() in {"all", "全体", "全体成员"}
+            or raw_at_name.lower() in {"all", "全体", "全体成员"}
+        )
+        op_key = ("mention_all", gid) if wants_at_all else (action_key, gid)
+        guard = check_turn_op_guard(event, op_key)
+        if guard == "duplicate":
+            logger.warning("[Q群趣味插件] 拦截同轮同群重复调用跨群发消息/艾特全体：group=%s at_all=%s", gid, wants_at_all)
+            if wants_at_all:
+                return f"本轮已经在{group_label}艾特过全体成员了，切勿重复打扰，直接向主人汇报即可。"
+            return f"本轮已经向{group_label}发送过消息了，请直接用平时口吻向主人简短汇报即可，不要重复发送。"
+        if guard == "turn_limit":
+            return "本轮已达到单次消息最大操作次数上限，为防误操作未继续发送群消息。"
 
         at_qq = ""
         at_disp = ""
-        if raw_at_qq or raw_at_name:
+        if wants_at_all:
+            allowed_at_all, deny_reason, _, _ = await check_group_at_all_remain(bot, gid)
+            if not allowed_at_all:
+                return _ret(
+                    "failed",
+                    f"无法在{group_label}艾特全体成员（原因：{deny_reason}），消息未发出，请如实告知主人。",
+                )
+            at_qq = "all"
+            at_disp = "全体成员"
+        elif raw_at_qq or raw_at_name:
             if raw_at_qq.lower() in {"self", "me", "我", "本人", "主人"} and not raw_at_name:
                 at_qq = identity.sender_qq
                 at_disp = self._known_names.get(at_qq) or "主人"
@@ -3901,6 +4114,10 @@ class GroupAdminService:
                 at_qq = resolved.qq
                 at_disp = resolved.display_name or at_qq
 
+        mark_turn_op_done(event, op_key)
+        if wants_at_all:
+            mark_turn_op_done(event, (action_key, gid))
+
         # 组装真实 OneBot 消息段：可选引用回复段 + 可选真实 @段 + 可选 QQ 原生小黄脸表情 + 文本。
         outbound_segs: list[dict] = []
         clean_reply_mid = str(reply_message_id or "").strip()
@@ -3924,7 +4141,7 @@ class GroupAdminService:
                 outbound_segs.append({"type": "text", "data": {"text": strip_qq_face_tags(raw_msg)}})
 
         poked_ok = False
-        if bool(also_poke) and at_qq and at_qq != normalize_qq(event.get_self_id()):
+        if bool(also_poke) and at_qq and at_qq != "all" and at_qq != normalize_qq(event.get_self_id()):
             try:
                 await _send_group_poke(bot, gid, at_qq)
                 poked_ok = True
@@ -5720,20 +5937,9 @@ class GroupAdminService:
         duration_seconds: int = -1,
         target_name: str = "",
         group_id: str = "",
-    ) -> str | None:
-        """执行禁言或解除禁言（支持群内免 @ 找人及固定主人私聊远程指定群操作）。"""
+    ) -> str:
+        """执行禁言或解除禁言（支持群内免 @ 找人、固定主人私聊远程指定群与多操作协同）。"""
         action_key = "ban"
-        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
-            logger.warning("[Q群趣味插件] 拦截同轮重复调用禁言工具并结束循环")
-            if not event.get_extra(DELIVERED_REPLY_KEY):
-                fallback = (
-                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
-                    or "刚才已经处理过这次禁言操作啦。"
-                )
-                await deliver_action_reply(event, fallback)
-            return None
-
-        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
         owner_qq = self.config.get("owner_qq", "")
         if not self.config.get("group_admin_enabled", True):
             return await self._finish_admin(
@@ -5806,6 +6012,15 @@ class GroupAdminService:
                 identity=identity,
             )
         target = resolved.qq
+
+        op_key = (action_key, gid, target)
+        guard = check_turn_op_guard(event, op_key)
+        if guard == "duplicate":
+            logger.warning("[Q群趣味插件] 拦截同轮重复禁言/解禁同一成员：group=%s target=%s", gid, target)
+            return f"本轮已经对目标成员（QQ {target}）执行过禁言/解禁操作了，切勿重复调用。"
+        if guard == "turn_limit":
+            return "本轮已达到单次消息最大操作次数上限，未继续执行禁言操作。"
+        mark_turn_op_done(event, op_key)
 
         exists, target_role, target_name = await query_member_info(bot, gid, target)
         if not exists:
@@ -5890,20 +6105,9 @@ class GroupAdminService:
         reject_add_request: bool = False,
         target_name: str = "",
         group_id: str = "",
-    ) -> str | None:
-        """执行踢人（仅限固定主人，支持群内与私聊远程指定群精准唯一找人），完成后由主模型自然回复。"""
+    ) -> str:
+        """执行踢人（仅限固定主人，支持群内与私聊远程指定群精准唯一找人及多操作协同）。"""
         action_key = "kick"
-        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
-            logger.warning("[Q群趣味插件] 拦截同轮重复调用踢人工具并结束循环")
-            if not event.get_extra(DELIVERED_REPLY_KEY):
-                fallback = (
-                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
-                    or "刚才已经处理过这次踢人操作啦。"
-                )
-                await deliver_action_reply(event, fallback)
-            return None
-
-        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
         owner_qq = self.config.get("owner_qq", "")
         if not self.config.get("group_admin_enabled", True):
             return await self._finish_admin(
@@ -5970,6 +6174,15 @@ class GroupAdminService:
             )
         target = resolved.qq
 
+        op_key = (action_key, gid, target)
+        guard = check_turn_op_guard(event, op_key)
+        if guard == "duplicate":
+            logger.warning("[Q群趣味插件] 拦截同轮重复踢出同一成员：group=%s target=%s", gid, target)
+            return f"本轮已经对目标成员（QQ {target}）执行过踢人操作了，切勿重复调用。"
+        if guard == "turn_limit":
+            return "本轮已达到单次消息最大操作次数上限，未继续执行踢人操作。"
+        mark_turn_op_done(event, op_key)
+
         exists, target_role, target_name = await query_member_info(bot, gid, target)
         if not exists:
             return await self._finish_admin(
@@ -6031,20 +6244,9 @@ class GroupAdminService:
         card: str = "",
         target_name: str = "",
         group_id: str = "",
-    ) -> str | None:
-        """修改指定成员的群昵称（支持群内与固定主人私聊远程指定群修改），完成后由主模型自然回复。"""
+    ) -> str:
+        """修改指定成员的群昵称（支持群内、固定主人私聊远程指定群及多操作协同）。"""
         action_key = "set_card"
-        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
-            logger.warning("[Q群趣味插件] 拦截同轮重复调用改群昵称工具并结束循环")
-            if not event.get_extra(DELIVERED_REPLY_KEY):
-                fallback = (
-                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
-                    or "刚才已经处理过这次改群昵称操作啦。"
-                )
-                await deliver_action_reply(event, fallback)
-            return None
-
-        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
         owner_qq = self.config.get("owner_qq", "")
         if not self.config.get("group_admin_enabled", True):
             return await self._finish_admin(
@@ -6121,6 +6323,15 @@ class GroupAdminService:
                 )
             target = resolved.qq
 
+        op_key = (action_key, gid, target)
+        guard = check_turn_op_guard(event, op_key)
+        if guard == "duplicate":
+            logger.warning("[Q群趣味插件] 拦截同轮重复修改同一成员群昵称：group=%s target=%s", gid, target)
+            return f"本轮已经修改过目标成员（QQ {target}）的群昵称了，切勿重复调用。"
+        if guard == "turn_limit":
+            return "本轮已达到单次消息最大操作次数上限，未继续修改群昵称。"
+        mark_turn_op_done(event, op_key)
+
         exists, target_role, target_name_disp = await query_member_info(bot, gid, target)
         if not exists:
             return await self._finish_admin(
@@ -6194,20 +6405,9 @@ class GroupAdminService:
         count: int = 1,
         target_name: str = "",
         group_id: str = "",
-    ) -> str | None:
-        """执行消息撤回（支持群内撤回与固定主人私聊远程指定群撤回机器人或指定成员的近期消息）。"""
+    ) -> str:
+        """执行消息撤回（支持群内撤回、固定主人私聊远程指定群撤回及多操作协同）。"""
         action_key = "recall"
-        if event.get_extra(ADMIN_ATTEMPT_PREFIX + action_key, False):
-            logger.warning("[Q群趣味插件] 拦截同轮重复调用撤回工具并结束循环")
-            if not event.get_extra(DELIVERED_REPLY_KEY):
-                fallback = (
-                    event.get_extra(ADMIN_FALLBACK_PREFIX + action_key)
-                    or "刚才已经处理过这次撤回操作啦。"
-                )
-                await deliver_action_reply(event, fallback)
-            return None
-
-        event.set_extra(ADMIN_ATTEMPT_PREFIX + action_key, True)
         owner_qq = self.config.get("owner_qq", "")
         if not self.config.get("group_admin_enabled", True):
             return await self._finish_admin(
@@ -6321,6 +6521,13 @@ class GroupAdminService:
                         f"{reason}，我就不动这条消息啦。",
                         identity=identity,
                     )
+            op_key = (action_key, gid, f"reply:{reply_msg_id}")
+            guard = check_turn_op_guard(event, op_key)
+            if guard == "duplicate":
+                return "本轮已经撤回过这条引用消息了，切勿重复调用。"
+            if guard == "turn_limit":
+                return "本轮已达到单次消息最大操作次数上限，未继续执行撤回。"
+            mark_turn_op_done(event, op_key)
             try:
                 await bot.call_action(action="delete_msg", message_id=int(reply_msg_id))
                 logger.info(
@@ -6387,6 +6594,15 @@ class GroupAdminService:
                 f"{reason}，我就不撤回啦。",
                 identity=identity,
             )
+
+        op_key = (action_key, gid, target)
+        guard = check_turn_op_guard(event, op_key)
+        if guard == "duplicate":
+            logger.warning("[Q群趣味插件] 拦截同轮重复撤回同一成员消息：group=%s target=%s", gid, target)
+            return f"本轮已经撤回过该目标（QQ {target}）的近期消息了，切勿重复调用。"
+        if guard == "turn_limit":
+            return "本轮已达到单次消息最大操作次数上限，未继续执行撤回。"
+        mark_turn_op_done(event, op_key)
 
         msg_ids = await self._collect_target_message_ids(bot, gid, target, max_recall)
         if not msg_ids:
@@ -6489,42 +6705,16 @@ class GroupAdminService:
         summary: str,
         fallback: str,
         identity: Identity | None = None,
-    ) -> None:
-        """记录群管动作真实结果，调用主模型无工具生成当前人设的自然回复并结束本轮循环。"""
+    ) -> str:
+        """记录群管动作真实结果并返回给主模型继续执行本轮其他操作或统一生成自然回复（全面支持单轮多操作协同）。"""
         event.set_extra(ADMIN_RESULT_KEY, (action_key, status))
         event.set_extra(ADMIN_FALLBACK_PREFIX + action_key, fallback)
-        owner_qq = self.config.get("owner_qq", "")
-        if identity is None:
-            identity = identify(event, owner_qq, recognize_roles=True)
-        gid = normalize_qq(event.get_group_id())
-        face_on = bool(self.config.get("qq_face_enabled", True))
-        face_max = bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
-        aliases = normalize_word_list(self.config.get("bot_aliases", []))
-        alias_guard = (
-            f"你自己的常用称呼是「{' / '.join(aliases[:4])}」，发言者叫这个称呼是在叫你本人，切勿把你自己的称呼误说成被操作或收消息的对象。"
-            if aliases
-            else ""
+        suffix = (
+            "（本项操作已完成，切勿对同一目标重复调用；如果用户本条消息还要求了其他操作请继续调用对应工具，全部完成后再统一用平时人设简短自然回复。）"
+            if status == "success"
+            else "（本项操作未实际生效，切勿假称已执行；如果用户本条消息还有其他独立操作可按规则继续，全部处理完后再统一用平时人设如实自然回复。）"
         )
-        reply = await compose_natural_action_reply(
-            self.context,
-            event,
-            action_summary=summary,
-            fallback=fallback,
-            identity=identity,
-            owner_qq=owner_qq,
-            recent_context=self.format_recent_messages(gid),
-            extra_rule=alias_guard,
-            known_names=self._known_names,
-            timeout_seconds=bounded_int(
-                self.config.get("active_reply_timeout_seconds", 20), 5, 60, 25
-            ),
-            qq_face_enabled=face_on,
-            qq_face_max=face_max,
-        )
-        await deliver_action_reply(
-            event, reply, qq_face_enabled=face_on, qq_face_max=face_max
-        )
-        return None
+        return f"{summary}{suffix}"
 
     async def handle_group_notice_or_request(self, event) -> bool:
         """统一处理 OneBot 加群申请自动审核、退群通知、群撤回留存与群聊戳一戳互动。"""

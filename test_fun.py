@@ -263,23 +263,10 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         event.bot.call_action.assert_awaited_once_with(
             action="send_like", user_id=123456789, times=9
         )
-        # 动作完成后立即用无工具主模型生成自然回复、发送一次、清空残留 result 并返回 None 结束循环。
-        self.assertIsNone(result)
-        main_provider.text_chat.assert_awaited_once()
-        self.assertIsNone(main_provider.text_chat.await_args.kwargs["func_tool"])
-        self.assertIn("元气满满的小助手", main_provider.text_chat.await_args.kwargs["system_prompt"])
-        self.assertIn("小助手早安，给我点赞9个呗", main_provider.text_chat.await_args.kwargs["prompt"])
-        event.send.assert_awaited_once()
-        self.assertEqual(
-            event.send.await_args.args[0].text,
-            "早安呀！刚给你点了 9 个赞啦，今天也要元气满满哦～",
-        )
-        self.assertIsNone(event.get_result())
+        # 动作完成后直接返回真实执行结果文本给主模型继续多操作或统一按人设自然回复。
+        self.assertIsInstance(result, str)
+        self.assertIn("点赞 9 个", result)
         self.assertEqual(event.get_extra(LIKE_RESULT_KEY), "success")
-        self.assertEqual(
-            event.get_extra(DELIVERED_REPLY_KEY),
-            "早安呀！刚给你点了 9 个赞啦，今天也要元气满满哦～",
-        )
 
     async def test_explicit_command_pre_executes_then_hands_off_to_model_reply(self):
         plugin = self.make_plugin({"like_max_times": 20})
@@ -347,23 +334,21 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         result = await plugin.like_qq_homepage(
             event, target_qq="234567890", times=0
         )
-        self.assertIsNone(result)
+        self.assertIsInstance(result, str)
+        self.assertIn("点赞 2 个", result)
         self.assertIn("点赞 2 个", event.get_extra(LIKE_SUMMARY_KEY))
-        event.send.assert_awaited_once()
-        self.assertIn("2 个赞", event.send.await_args.args[0].text)
         event.bot.call_action.assert_awaited_once_with(
             action="send_like", user_id=234567890, times=2
         )
 
-        # 若同一条消息里再次被调用，绝不重复调 QQ 接口也不重复发消息。
+        # 若同一条消息里再次对同一目标调用，绝不重复调 QQ 接口。
         second = await plugin.like_qq_homepage(
             event, target_qq="234567890", times=2
         )
-        self.assertIsNone(second)
-        event.send.assert_awaited_once()
+        self.assertIn("切勿重复提交点赞", second)
         event.bot.call_action.assert_awaited_once()
 
-        # 冷却期内，另一条新消息再次请求点赞不应重复打 QQ 接口。
+        # 冷却期内，另一条新消息再次请求给同一目标点赞不应重复打 QQ 接口。
         next_event = make_event(
             [At(qq="234567890"), Plain("点赞")], sender=OWNER
         )
@@ -371,10 +356,9 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         cooldown_result = await plugin.like_qq_homepage(
             next_event, target_qq="234567890", times=2
         )
-        self.assertIsNone(cooldown_result)
-        self.assertIn("冷却时间", next_event.get_extra(LIKE_SUMMARY_KEY))
+        self.assertIsInstance(cooldown_result, str)
+        self.assertIn("冷却时间", cooldown_result)
         self.assertEqual(next_event.get_extra(LIKE_RESULT_KEY), "cooldown")
-        self.assertIn("等一会儿", next_event.get_result().text)
         event.bot.call_action.assert_awaited_once()
 
     async def test_failed_like_is_not_retried_in_the_same_llm_turn(self):
@@ -385,13 +369,12 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         )
 
         failed = await plugin.like_qq_homepage(event, target_qq="self", times=2)
-        self.assertIsNone(failed)
-        self.assertIn("未返回明确确认结果", event.get_extra(LIKE_SUMMARY_KEY))
-        self.assertIn("没确认点赞结果", event.get_result().text)
+        self.assertIsInstance(failed, str)
+        self.assertIn("未返回明确确认结果", failed)
         self.assertEqual(event.get_extra(LIKE_RESULT_KEY), "unknown")
 
         retried = await plugin.like_qq_homepage(event, target_qq="self", times=2)
-        self.assertIsNone(retried)
+        self.assertIn("切勿重复提交点赞", retried)
         event.bot.call_action.assert_awaited_once()
 
     async def test_qq_daily_limit_and_privacy_errors_are_recognized(self):
@@ -416,9 +399,8 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         res_limit = await plugin.like_qq_homepage(
             limit_event, target_qq="self", times=2
         )
-        self.assertIsNone(res_limit)
-        self.assertIn("已达上限", limit_event.get_extra(LIKE_SUMMARY_KEY))
-        self.assertIn("上限", limit_event.get_result().text)
+        self.assertIsInstance(res_limit, str)
+        self.assertIn("已达上限", res_limit)
         self.assertEqual(limit_event.get_extra(LIKE_RESULT_KEY), "daily_limit")
 
         priv_event = make_event(
@@ -438,9 +420,8 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         res_priv = await plugin.like_qq_homepage(
             priv_event, target_qq="234567890", times=2
         )
-        self.assertIsNone(res_priv)
-        self.assertIn("对方权限设置", priv_event.get_extra(LIKE_SUMMARY_KEY))
-        self.assertIn("点赞权限", priv_event.get_result().text)
+        self.assertIsInstance(res_priv, str)
+        self.assertIn("对方权限设置", res_priv)
         self.assertEqual(priv_event.get_extra(LIKE_RESULT_KEY), "target_privacy")
 
     async def test_like_max_times_can_be_configured_up_to_50(self):
@@ -450,8 +431,8 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
             call_action=AsyncMock(return_value={"status": "ok", "retcode": 0})
         )
         res = await plugin.like_qq_homepage(event, target_qq="self", times=80)
-        self.assertIsNone(res)
-        self.assertIn("点赞 50 个", event.get_extra(LIKE_SUMMARY_KEY))
+        self.assertIsInstance(res, str)
+        self.assertIn("点赞 50 个", res)
         event.bot.call_action.assert_awaited_once_with(
             action="send_like", user_id=123456789, times=50
         )
@@ -473,8 +454,8 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         result = await plugin.like_qq_homepage(
             owner_event, target_qq="234567890", times=20
         )
-        self.assertIsNone(result)
-        self.assertIn("点赞 20 个", owner_event.get_extra(LIKE_SUMMARY_KEY))
+        self.assertIsInstance(result, str)
+        self.assertIn("点赞 20 个", result)
         owner_event.bot.call_action.assert_awaited_once_with(
             action="send_like", user_id=234567890, times=20
         )
@@ -484,8 +465,8 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         denied = await plugin.like_qq_homepage(
             member_event, target_qq="234567890", times=1
         )
-        self.assertIsNone(denied)
-        self.assertIn("无权给其他群友点赞", member_event.get_extra(LIKE_SUMMARY_KEY))
+        self.assertIsInstance(denied, str)
+        self.assertIn("无权给其他群友点赞", denied)
         self.assertEqual(member_event.get_extra(LIKE_RESULT_KEY), "permission_denied")
         member_event.bot.call_action.assert_not_awaited()
 
@@ -504,8 +485,8 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
             call_action=AsyncMock(return_value={"status": "ok", "retcode": 0})
         )
         result = await plugin.like_qq_homepage(event, target_qq="234567890", times=99)
-        self.assertIsNone(result)
-        self.assertIn("点赞 7 个", event.get_extra(LIKE_SUMMARY_KEY))
+        self.assertIsInstance(result, str)
+        self.assertIn("点赞 7 个", result)
         event.bot.call_action.assert_awaited_once_with(
             action="send_like", user_id=234567890, times=7
         )
@@ -515,8 +496,8 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         event.bot = SimpleNamespace(call_action=AsyncMock())
         plugin = self.make_plugin()
         result = await plugin.like_qq_homepage(event, target_qq="345678901", times=1)
-        self.assertIsNone(result)
-        self.assertIn("识别出唯一明确的点赞对象", event.get_extra(LIKE_SUMMARY_KEY))
+        self.assertIsInstance(result, str)
+        self.assertIn("识别出唯一明确的点赞对象", result)
         self.assertEqual(event.get_extra(LIKE_RESULT_KEY), "invalid_target")
         event.bot.call_action.assert_not_awaited()
 
@@ -525,8 +506,8 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         result = await disabled.like_qq_homepage(
             disabled_event, target_qq="234567890", times=1
         )
-        self.assertIsNone(result)
-        self.assertIn("关闭", disabled_event.get_extra(LIKE_SUMMARY_KEY))
+        self.assertIsInstance(result, str)
+        self.assertIn("关闭", result)
         self.assertEqual(disabled_event.get_extra(LIKE_RESULT_KEY), "disabled")
 
         denied = self.make_plugin(
@@ -536,8 +517,8 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         result = await denied.like_qq_homepage(
             denied_event, target_qq="234567890", times=1
         )
-        self.assertIsNone(result)
-        self.assertIn("没有开放", denied_event.get_extra(LIKE_SUMMARY_KEY))
+        self.assertIsInstance(result, str)
+        self.assertIn("没有开放", result)
         self.assertEqual(denied_event.get_extra(LIKE_RESULT_KEY), "group_denied")
 
     async def test_owner_can_like_by_nickname_without_at_and_ambiguous_name_is_rejected(self):
@@ -563,9 +544,9 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         res = await plugin.like_qq_homepage(
             owner_ev, target_qq="六花花", times=2
         )
-        self.assertIsNone(res)
+        self.assertIsInstance(res, str)
         self.assertEqual(owner_ev.get_extra(LIKE_RESULT_KEY), "success")
-        self.assertIn("可爱六花花", owner_ev.get_extra(LIKE_SUMMARY_KEY))
+        self.assertIn("可爱六花花", res)
         bot.call_action.assert_any_await(
             action="send_like", user_id=234567890, times=2
         )
@@ -585,10 +566,10 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         plugin._like_cooldowns.clear()
         amb_ev = make_event([Plain("小助手给小明点两个赞")], sender=OWNER)
         amb_ev.bot = bot
-        await plugin.like_qq_homepage(amb_ev, target_name="小明", times=2)
+        res_amb = await plugin.like_qq_homepage(amb_ev, target_name="小明", times=2)
         self.assertEqual(amb_ev.get_extra(LIKE_RESULT_KEY), "ambiguous_target")
-        self.assertIn("小明一号", amb_ev.get_result().text)
-        self.assertIn("小明二号", amb_ev.get_result().text)
+        self.assertIn("小明一号", res_amb)
+        self.assertIn("小明二号", res_amb)
 
     async def test_model_tool_is_removed_when_not_available(self):
         plugin = self.make_plugin(

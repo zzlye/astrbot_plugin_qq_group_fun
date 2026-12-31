@@ -214,7 +214,7 @@ class NoticeAndFaceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ev_member.get_extra(ADMIN_RESULT_KEY), ("send_notice", "permission_denied"))
         bot.call_action.assert_not_awaited()
 
-        # 2. 群管理员可以发布并置顶群公告，且自然回复中的 [QQ表情:打招呼] 被渲染成真实 Face(341)
+        # 2. 群管理员可以发布并置顶群公告，直接返回事实文本给主模型继续多操作或统一自然回复
         ev_admin = make_group_event(
             [Plain("发个置顶群公告：今晚八点维护")],
             sender=ADMIN,
@@ -224,7 +224,8 @@ class NoticeAndFaceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         ev_admin.chain_result = lambda segs: SimpleNamespace(chain=segs)
         res = await plugin.send_qq_group_notice(ev_admin, content="今晚八点维护", pinned=True)
-        self.assertIsNone(res)
+        self.assertIsInstance(res, str)
+        self.assertIn("发布新群公告并已置顶", res)
         self.assertEqual(ev_admin.get_extra(ADMIN_RESULT_KEY), ("send_notice", "success"))
         bot.call_action.assert_awaited_once_with(
             action="_send_group_notice",
@@ -234,13 +235,19 @@ class NoticeAndFaceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         # 缓存已失效
         self.assertNotIn(GROUP, plugin.group_admin._notice_cache)
-        # 发送给群的消息链包含原生 Face(341)
-        ev_admin.send.assert_awaited_once()
-        sent_chain = ev_admin.send.await_args.args[0].chain
-        self.assertTrue(any(isinstance(s, Face) and s.id == 341 for s in sent_chain))
+        # 验证回复渲染钩子会把主模型回复里的 [QQ表情:打招呼] 转为真实 Face(341)
+        ev_admin.set_result(
+            SimpleNamespace(
+                is_llm_result=lambda: True,
+                chain=[Plain("新群公告已经发好啦，大家记得看哦[QQ表情:打招呼]")],
+            )
+        )
+        await plugin.render_qq_faces_in_result(ev_admin)
+        self.assertTrue(any(isinstance(s, Face) and s.id == 341 for s in ev_admin.get_result().chain))
 
-        # 3. 同轮重复调用发群公告工具直接拦截，绝不重复发布
-        await plugin.send_qq_group_notice(ev_admin, content="今晚八点维护", pinned=True)
+        # 3. 同轮同群重复调用发群公告工具直接拦截，绝不重复发布
+        res_dup = await plugin.send_qq_group_notice(ev_admin, content="今晚八点维护", pinned=True)
+        self.assertIn("发布过群公告", res_dup)
         bot.call_action.assert_awaited_once()
 
     async def test_ad_patrol_reply_converts_qq_face_to_onebot_segments(self):
