@@ -817,6 +817,124 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
         )
         await plugin.group_admin.close()
 
+    async def test_schedule_qq_group_task_cross_year_parse_fire_and_permission(self):
+        """验证准点定时群发工具：跨年时间解析、到点同时触发 @全体成员 + 发群公告 + 回报主人，取消与非主人严拒。"""
+        import asyncio
+        from datetime import datetime
+        from .group_admin import (
+            SCHEDULE_GROUP_TASK_TOOL,
+            parse_schedule_run_at,
+        )
+
+        # 1. 跨年时间解析：12月31日 23:55 传入 "1月1日0点" / "01-01 00:00" / "今晚12点" / "00:00" 均应精确解析为次年 01-01 00:00:00
+        ref_now = datetime(2026, 12, 31, 23, 55, 0)
+        expected_ts = datetime(2027, 1, 1, 0, 0, 0).timestamp()
+        for expr in ("1月1日0点", "1月1日 00:00", "01-01 00:00", "2027-01-01 00:00:00", "明天0点", "今晚12点", "00:00", "元旦零点"):
+            ts, err = parse_schedule_run_at(expr, now=ref_now)
+            self.assertEqual(err, "", f"expr={expr} failed: {err}")
+            self.assertEqual(ts, expected_ts, f"expr={expr} parsed wrong time")
+
+        gid = "300000088"
+
+        async def _call_action(action="", **kwargs):
+            if action == "get_group_list":
+                return [{"group_id": int(gid), "group_name": "测试交流群"}]
+            if action == "get_group_at_all_remain":
+                return {"can_at_all": True, "remain_at_all_count_for_group": 10, "remain_at_all_count_for_uin": 10}
+            return {"status": "ok", "retcode": 0, "data": {"message_id": 55501}}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=_call_action))
+        plugin = make_plugin(
+            {
+                "owner_qq": OWNER,
+                "private_control_enabled": True,
+                "private_require_alias": True,
+                "bot_aliases": ["小助手"],
+                "_ad_patrol_offense_storage_path": ":memory:",
+                "_private_inbox_storage_path": ":memory:",
+                "_scheduled_tasks_storage_path": ":memory:",
+            }
+        )
+
+        # 2. 非主人绝不允许创建定时任务，且 prepare_fun_tools 隐藏该工具
+        non_owner_ev = make_group_event([Plain("帮我定时发公告")], sender=MEMBER, role="member", group=gid, bot=bot)
+        req = SimpleNamespace(
+            prompt="帮我定时发公告",
+            system_prompt="",
+            func_tool=ToolSet(tools=[FunctionTool(name=SCHEDULE_GROUP_TASK_TOOL, description="定时", parameters={})]),
+            extra_user_content_parts=[],
+        )
+        await plugin.prepare_fun_tools(non_owner_ev, req)
+        self.assertIsNone(req.func_tool.get_tool(SCHEDULE_GROUP_TASK_TOOL))
+        denied = await plugin.schedule_qq_group_task(
+            non_owner_ev,
+            action="add",
+            run_at="1秒后",
+            group_id=gid,
+            content="新年快乐",
+            at_all=True,
+            send_notice=True,
+        )
+        self.assertIn("权限不足", denied)
+        self.assertEqual(len(plugin.group_admin._scheduled_tasks), 0)
+
+        # 3. 固定主人私聊预约 1 秒后同时 @全体成员 + 发群公告，验证实际到点自动触发并私聊回报
+        owner_ev = make_private_event("小助手定时发跨年祝福", sender=OWNER, bot=bot)
+        await plugin.gate_private_chat(owner_ev)
+        long_text = "辞旧迎新\n祝大家 2027 新年快乐！"
+        added = await plugin.schedule_qq_group_task(
+            owner_ev,
+            action="add",
+            run_at="1秒后",
+            group_id="测试交流",
+            content=long_text,
+            at_all=True,
+            send_notice=True,
+        )
+        self.assertIn("已成功设定准点定时任务", added)
+        self.assertIn("@全体成员发送正文 + 发布群公告", added)
+
+        listed = await plugin.schedule_qq_group_task(owner_ev, action="list")
+        self.assertIn("测试交流群", listed)
+        self.assertIn("@全体成员+群公告", listed)
+
+        # 等待 1.3 秒让定时器真实触发
+        await asyncio.sleep(1.3)
+        self.assertEqual(len(plugin.group_admin._scheduled_tasks), 0)
+        bot.call_action.assert_any_await(
+            action="send_group_msg",
+            group_id=int(gid),
+            message=[
+                {"type": "at", "data": {"qq": "all"}},
+                {"type": "text", "data": {"text": " "}},
+                {"type": "text", "data": {"text": long_text}},
+            ],
+        )
+        bot.call_action.assert_any_await(
+            action="_send_group_notice",
+            group_id=int(gid),
+            content=long_text,
+        )
+        # 验证向主人私聊发了执行回报
+        private_receipts = [
+            call.kwargs
+            for call in bot.call_action.await_args_list
+            if call.kwargs.get("action") == "send_private_msg"
+        ]
+        self.assertTrue(private_receipts)
+        self.assertEqual(private_receipts[-1]["user_id"], int(OWNER))
+        self.assertIn("定时群任务已执行", private_receipts[-1]["message"])
+
+        # 4. 验证创建远期任务后取消功能
+        added2 = await plugin.schedule_qq_group_task(
+            owner_ev, action="add", run_at="10分钟后", group_id="测试交流", content="待取消通知"
+        )
+        self.assertIn("已成功设定准点定时任务", added2)
+        cancelled = await plugin.schedule_qq_group_task(owner_ev, action="cancel", task_id="all")
+        self.assertIn("已取消全部 1 个", cancelled)
+        self.assertEqual(len(plugin.group_admin._scheduled_tasks), 0)
+        await plugin.group_admin.close()
+
 
 if __name__ == "__main__":
     unittest.main()

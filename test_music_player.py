@@ -150,6 +150,64 @@ class MusicPlayerUnitTests(unittest.IsolatedAsyncioTestCase):
             r_lrc = await plugin.query_qq_song_lyrics(ev_lrc, song_name="晴天", artist="周杰伦")
             self.assertIn("故事的小黄花", r_lrc)
 
+    def test_kuwo_nested_parser_and_parallel_source_circuit_breaker(self):
+        """验证酷我含嵌套对象的搜索结果完整解析，以及慢音源挂起时并发不阻塞并自动熔断跳过。"""
+        import time as _time
+        from .music_player import (
+            FULL_TRACK_MIN_BYTES,
+            _is_source_cooled_down,
+            _parse_kuwo_search_entries,
+            _reset_source_cooldowns,
+            _search_and_download_best_song_sync,
+        )
+
+        # 1. 酷我返回含嵌套 dict 的单引号结构（老正则会返回空，新解析器必须完整提取）
+        kuwo_raw = (
+            "{'HIT':'1','abslist':[{'MUSICRID':'MUSIC_596243616','SONGNAME':'我只在乎你',"
+            "'ARTIST':'邓丽君','ALBUM':'经典','payInfo':{'play':'1100'}}]}"
+        )
+        entries = _parse_kuwo_search_entries(kuwo_raw, limit=5)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["SONGNAME"], "我只在乎你")
+        self.assertEqual(entries[0]["ARTIST"], "邓丽君")
+
+        # 2. 模拟 vkeys 挂起 10 秒而网易云直连毫秒级返回，验证搜歌在 5 秒内完成、成功下载且 vkeys 被熔断
+        _reset_source_cooldowns()
+        full_mp3 = _fake_mp3_bytes(FULL_TRACK_MIN_BYTES + 4096)
+
+        def _slow_vkeys(*_a, **_kw):
+            _time.sleep(8.0)
+            return []
+
+        wy_cand = SongCandidate(
+            source="netease_direct",
+            source_label="网易云音乐",
+            song_id="1888076998",
+            title="我只在乎你",
+            artist="邓丽君",
+            score=1.35,
+        )
+        t0 = _time.monotonic()
+        with (
+            patch("astrbot_plugin_qq_group_fun.music_player._search_vkeys_sync", side_effect=_slow_vkeys),
+            patch("astrbot_plugin_qq_group_fun.music_player._search_netease_direct_sync", return_value=[wy_cand]),
+            patch("astrbot_plugin_qq_group_fun.music_player._search_kuwo_sync", return_value=[]),
+            patch(
+                "astrbot_plugin_qq_group_fun.music_player._download_verified_audio_ex_sync",
+                return_value=(full_mp3, "mp3", False),
+            ),
+        ):
+            cand, audio, fmt, err = _search_and_download_best_song_sync("我只在乎你", "邓丽君")
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(err, "")
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand.title, "我只在乎你")
+        self.assertEqual(fmt, "mp3")
+        self.assertGreaterEqual(len(audio), FULL_TRACK_MIN_BYTES)
+        self.assertLess(elapsed, 6.0)
+        self.assertTrue(_is_source_cooled_down("vkeys"))
+        _reset_source_cooldowns()
+
 
 if __name__ == "__main__":
     unittest.main()

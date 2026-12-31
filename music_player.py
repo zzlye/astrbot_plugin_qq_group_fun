@@ -1,7 +1,9 @@
 """多音源自然点歌与查歌词模块：多平台精准搜歌、严格音频校验、ffmpeg 规范转码与 base64 稳定发语音/文件。"""
 
+import ast
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor, wait as cf_wait
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import html
@@ -12,6 +14,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 
@@ -26,8 +29,35 @@ MUSIC_LYRICS_TOOL = "query_qq_song_lyrics"
 
 # 严格音频体积边界：低于 16KB 一律视为无效错误页（彻底杜绝 8 字节假 MP3 文件），上限 35MB 防止内存暴涨。
 MIN_VALID_AUDIO_BYTES = 16 * 1024
+# 低于 750KB 的有效 MP3 可能是 30 秒试听片段，优先继续尝试其他音源拿完整版，全部没有再回退播放。
+FULL_TRACK_MIN_BYTES = 750 * 1024
 MAX_DOWNLOAD_AUDIO_BYTES = 35 * 1024 * 1024
 MAX_FILE_UPLOAD_BYTES = 15 * 1024 * 1024
+
+# 音源/镜像临时熔断冷却表：上游挂起或超时后跳过 5 分钟，彻底避免单源拖死整个点歌流程。
+_SOURCE_COOLDOWN_UNTIL: dict[str, float] = {}
+_SOURCE_COOLDOWN_SECONDS = 300.0
+
+
+def _is_source_cooled_down(key: str) -> bool:
+    """检查指定音源或镜像当前是否处于熔断冷却期。"""
+    until = _SOURCE_COOLDOWN_UNTIL.get(key, 0.0)
+    return until > time.monotonic()
+
+
+def _mark_source_failed(key: str, seconds: float = _SOURCE_COOLDOWN_SECONDS) -> None:
+    """记录音源超时或故障并进入短暂熔断冷却，避免连续请求反复卡死。"""
+    _SOURCE_COOLDOWN_UNTIL[key] = time.monotonic() + max(10.0, float(seconds))
+
+
+def _mark_source_ok(key: str) -> None:
+    """音源恢复正常时立即解除冷却标记。"""
+    _SOURCE_COOLDOWN_UNTIL.pop(key, None)
+
+
+def _reset_source_cooldowns() -> None:
+    """清空音源熔断缓存（供单元测试或手动重置使用）。"""
+    _SOURCE_COOLDOWN_UNTIL.clear()
 
 _HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
@@ -222,9 +252,10 @@ def _search_vkeys_sync(platform: str, query: str, artist_hint: str, limit: int =
     src_code = "vkeys_qq" if platform == "tencent" else "vkeys_wy"
     src_label = "QQ音乐" if platform == "tencent" else "网易云音乐"
     url = f"https://api.vkeys.cn/v2/music/{platform}?word={urllib.parse.quote(query)}&num={limit}"
-    payload = _http_get_json_sync(url, timeout=8.0)
+    payload = _http_get_json_sync(url, timeout=5.0)
     if not isinstance(payload, dict) or payload.get("code") != 200:
         return []
+    _mark_source_ok("vkeys")
     items = payload.get("data")
     if isinstance(items, dict):
         items = [items]
@@ -260,6 +291,8 @@ def _search_vkeys_sync(platform: str, query: str, artist_hint: str, limit: int =
 
 def _resolve_vkeys_audio_url_sync(cand: SongCandidate) -> str:
     """为 vkeys 候选歌曲换取真实音频直链（优先标准 MP3 音质提速省流，失败再回退默认音质）。"""
+    if _is_source_cooled_down("vkeys"):
+        return ""
     platform = "tencent" if cand.source == "vkeys_qq" else "netease"
     # QQ/网易云优先通过精准 id/mid 拉取，若未命中再通过 word+choose 拉取。
     urls_to_try: list[str] = []
@@ -272,10 +305,9 @@ def _resolve_vkeys_audio_url_sync(cand: SongCandidate) -> str:
     if cand.query_word:
         q = urllib.parse.quote(cand.query_word)
         urls_to_try.append(f"https://api.vkeys.cn/v2/music/{platform}?word={q}&choose={cand.choose_index}&quality=4")
-        urls_to_try.append(f"https://api.vkeys.cn/v2/music/{platform}?word={q}&choose={cand.choose_index}")
 
-    for u in urls_to_try:
-        payload = _http_get_json_sync(u, timeout=8.0)
+    for u in urls_to_try[:3]:
+        payload = _http_get_json_sync(u, timeout=5.0)
         if not isinstance(payload, dict) or payload.get("code") != 200:
             continue
         data = payload.get("data")
@@ -287,9 +319,9 @@ def _resolve_vkeys_audio_url_sync(cand: SongCandidate) -> str:
 
 
 def _search_netease_direct_sync(query: str, artist_hint: str, limit: int = 5) -> list[SongCandidate]:
-    """直连网易云 cloudsearch 接口（免费直链兜底，不依赖任何第三方中转）。"""
+    """直连网易云 cloudsearch 接口（毫秒级响应，配合多路 Meting 镜像与官方外链稳定播放）。"""
     url = f"https://music.163.com/api/cloudsearch/pc?s={urllib.parse.quote(query)}&type=1&limit={limit}"
-    payload = _http_get_json_sync(url, headers={"Referer": "https://music.163.com/"}, timeout=8.0)
+    payload = _http_get_json_sync(url, headers={"Referer": "https://music.163.com/"}, timeout=5.0)
     if not isinstance(payload, dict):
         return []
     songs = (payload.get("result") or {}).get("songs") or []
@@ -310,27 +342,84 @@ def _search_netease_direct_sync(query: str, artist_hint: str, limit: int = 5) ->
         out.append(
             SongCandidate(
                 source="netease_direct",
-                source_label="网易云直连",
+                source_label="网易云音乐",
                 song_id=sid,
                 title=title,
                 artist=artists,
                 album=_clean_text((entry.get("al") or {}).get("name") or ""),
                 query_word=query,
-                audio_url=f"https://music.163.com/song/media/outer/url?id={sid}.mp3",
+                audio_url="",
                 score=sc,
             )
         )
     return out
 
 
+def _netease_audio_mirrors(song_id: str) -> list[tuple[str, str]]:
+    """生成网易云歌曲 ID 的多路音频直链（优先高速 Meting 镜像，回退官方免费外链）。"""
+    sid = urllib.parse.quote(str(song_id or "").strip())
+    if not sid:
+        return []
+    mirrors = [
+        ("meting_qijieya", f"https://api.qijieya.cn/meting/?type=url&id={sid}"),
+        ("meting_injahow", f"https://api.injahow.cn/meting/?type=url&id={sid}"),
+        ("netease_outer", f"https://music.163.com/song/media/outer/url?id={sid}.mp3"),
+    ]
+    active = [m for m in mirrors if not _is_source_cooled_down(m[0])]
+    return active or mirrors
+
+
+def _parse_kuwo_search_entries(txt: str, limit: int = 5) -> list[dict]:
+    """安全解析酷我搜索返回的单引号类 JSON（修复含嵌套大括号导致正则漏匹配的问题）。"""
+    if not txt:
+        return []
+    parsed = None
+    try:
+        parsed = json.loads(txt)
+    except Exception:
+        try:
+            parsed = ast.literal_eval(txt)
+        except Exception:
+            parsed = None
+
+    if isinstance(parsed, dict):
+        abslist = parsed.get("abslist")
+        if isinstance(abslist, list):
+            return [x for x in abslist[:limit] if isinstance(x, dict)]
+
+    # 兜底：若接口偶发非法转义导致字面量解析失败，按 MUSICRID 切片逐段提取核心字段。
+    entries: list[dict] = []
+    parts = re.split(r"(?='MUSICRID'\s*:\s*'MUSIC_\d+')", txt)
+    for chunk in parts:
+        m_id = re.search(r"'MUSICRID'\s*:\s*'MUSIC_(\d+)'", chunk)
+        if not m_id:
+            continue
+        m_name = re.search(r"'SONGNAME'\s*:\s*'([^']*)'", chunk)
+        m_art = re.search(r"'ARTIST'\s*:\s*'([^']*)'", chunk)
+        m_alb = re.search(r"'ALBUM'\s*:\s*'([^']*)'", chunk)
+        if not m_name:
+            continue
+        entries.append(
+            {
+                "MUSICRID": f"MUSIC_{m_id.group(1)}",
+                "SONGNAME": m_name.group(1),
+                "ARTIST": m_art.group(1) if m_art else "",
+                "ALBUM": m_alb.group(1) if m_alb else "",
+            }
+        )
+        if len(entries) >= limit:
+            break
+    return entries
+
+
 def _search_kuwo_sync(query: str, artist_hint: str, limit: int = 5) -> list[SongCandidate]:
-    """检索酷我曲库（antiserver 直链免费兜底）。"""
+    """检索酷我曲库（支持嵌套字段完整解析与 antiserver 免费直链）。"""
     url = (
         f"http://search.kuwo.cn/r.s?all={urllib.parse.quote(query)}"
         f"&ft=music&rformat=json&encoding=utf8&rn={limit}&pn=0"
     )
     try:
-        status, _, raw = _http_get_sync(url, timeout=8.0, max_bytes=256 * 1024)
+        status, _, raw = _http_get_sync(url, timeout=5.0, max_bytes=256 * 1024)
         if status != 200 or not raw:
             return []
         txt = raw.decode("utf-8", errors="ignore")
@@ -338,18 +427,12 @@ def _search_kuwo_sync(query: str, artist_hint: str, limit: int = 5) -> list[Song
         return []
 
     out: list[SongCandidate] = []
-    # 酷我返回的是单引号类 JSON 结构，逐段安全提取核心字段。
-    blocks = re.findall(r"\{[^{}]*'MUSICRID':'MUSIC_\d+'[^{}]*\}", txt)
-    for blk in blocks[:limit]:
-        m_id = re.search(r"'MUSICRID':'MUSIC_(\d+)'", blk)
-        m_name = re.search(r"'SONGNAME':'([^']*)'", blk)
-        m_art = re.search(r"'ARTIST':'([^']*)'", blk)
-        if not m_id or not m_name:
-            continue
-        rid = m_id.group(1)
-        title = _clean_text(m_name.group(1))
-        artist = _clean_text(m_art.group(1) if m_art else "")
-        if not title:
+    for entry in _parse_kuwo_search_entries(txt, limit=limit):
+        rid_raw = str(entry.get("MUSICRID") or "").strip()
+        rid = re.sub(r"^MUSIC_", "", rid_raw)
+        title = _clean_text(entry.get("SONGNAME") or "")
+        artist = _clean_text(entry.get("ARTIST") or "")
+        if not rid or not title:
             continue
         sc = score_song_candidate(query, artist_hint, title, artist)
         out.append(
@@ -359,6 +442,7 @@ def _search_kuwo_sync(query: str, artist_hint: str, limit: int = 5) -> list[Song
                 song_id=rid,
                 title=title,
                 artist=artist,
+                album=_clean_text(entry.get("ALBUM") or ""),
                 query_word=query,
                 score=sc,
             )
@@ -370,7 +454,7 @@ def _resolve_kuwo_audio_url_sync(cand: SongCandidate) -> str:
     """为酷我候选歌曲换取 MP3 音频直链。"""
     u = f"http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=MUSIC_{cand.song_id}&format=mp3&response=url"
     try:
-        status, _, raw = _http_get_sync(u, timeout=8.0, max_bytes=4096)
+        status, _, raw = _http_get_sync(u, timeout=6.0, max_bytes=4096)
         if status != 200 or not raw:
             return ""
         aurl = raw.decode("utf-8", errors="ignore").strip()
@@ -379,10 +463,10 @@ def _resolve_kuwo_audio_url_sync(cand: SongCandidate) -> str:
         return ""
 
 
-def _download_verified_audio_sync(url: str, timeout: float = 20.0) -> tuple[bytes, str]:
-    """下载音频并严格核验文件大小（>=16KB）与魔数头，彻底拦截假链接和 8 字节错误文件。"""
+def _download_verified_audio_ex_sync(url: str, timeout: float = 14.0) -> tuple[bytes, str, bool]:
+    """下载音频并严格校验体积与魔数，返回 (bytes, fmt, is_network_error)。"""
     if not url or not url.startswith(("http://", "https://")):
-        return b"", ""
+        return b"", "", False
     try:
         status, ct, raw = _http_get_sync(
             url,
@@ -390,23 +474,87 @@ def _download_verified_audio_sync(url: str, timeout: float = 20.0) -> tuple[byte
             max_bytes=MAX_DOWNLOAD_AUDIO_BYTES,
         )
     except Exception:
-        return b"", ""
+        return b"", "", True
     if status != 200 or len(raw) > MAX_DOWNLOAD_AUDIO_BYTES:
-        return b"", ""
+        return b"", "", False
     fmt = detect_audio_format(raw, ct)
     if not fmt:
-        return b"", ""
+        return b"", "", False
+    return raw, fmt, False
+
+
+def _download_verified_audio_sync(url: str, timeout: float = 14.0) -> tuple[bytes, str]:
+    """下载音频并严格核验文件大小（>=16KB）与魔数头，彻底拦截假链接和 8 字节错误文件。"""
+    raw, fmt, _ = _download_verified_audio_ex_sync(url, timeout=timeout)
     return raw, fmt
+
+
+def _run_parallel_sources_sync(
+    runners: list[tuple[str, str, object]],
+    *,
+    max_wait_sec: float = 6.0,
+    fast_wait_sec: float = 3.2,
+) -> list[SongCandidate]:
+    """并发请求多音源并带硬截止超时与非阻塞回收，防止单个挂死上游拖垮整体搜歌。"""
+    if not runners:
+        return []
+    ex = ThreadPoolExecutor(max_workers=len(runners))
+    fut_meta = {}
+    all_candidates: list[SongCandidate] = []
+    try:
+        for src_name, cooldown_key, fn in runners:
+            fut = ex.submit(fn)
+            fut_meta[fut] = (src_name, cooldown_key)
+
+        deadline = time.monotonic() + max_wait_sec
+        pending = set(fut_meta.keys())
+
+        # 第一阶段等待快源返回；若直连音源已拿到高匹配结果，再最多额外等 1.2 秒便直接进入下载。
+        first_wait = min(fast_wait_sec, max(0.5, deadline - time.monotonic()))
+        done, pending = cf_wait(pending, timeout=first_wait)
+        for f in done:
+            try:
+                res = f.result()
+                if isinstance(res, list):
+                    all_candidates.extend(res)
+            except Exception:
+                pass
+
+        if pending:
+            has_strong_hit = any(c.score >= 0.72 for c in all_candidates)
+            rem = deadline - time.monotonic()
+            extra_wait = min(1.2 if has_strong_hit else rem, max(0.0, rem))
+            if extra_wait > 0.05:
+                done2, pending = cf_wait(pending, timeout=extra_wait)
+                for f in done2:
+                    try:
+                        res = f.result()
+                        if isinstance(res, list):
+                            all_candidates.extend(res)
+                    except Exception:
+                        pass
+
+        # 对超过截止时间仍卡死的音源立刻熔断冷却（例如多 IP 挂起导致 24s 超时的上游）。
+        for slow_fut in pending:
+            _, cd_key = fut_meta[slow_fut]
+            if cd_key:
+                _mark_source_failed(cd_key)
+                logger.warning("[Q群趣味插件] 音源 %s 搜歌超时，已自动跳过并熔断冷却 %ss", cd_key, int(_SOURCE_COOLDOWN_SECONDS))
+    finally:
+        # 绝不能 wait=True，否则慢线程的底层 socket 超时会反向阻塞主流程。
+        ex.shutdown(wait=False, cancel_futures=True)
+    return all_candidates
 
 
 def _search_and_download_best_song_sync(
     song_name: str, artist: str = ""
 ) -> tuple[SongCandidate | None, bytes, str, str]:
-    """多音源并行思想逐级择优搜歌并下载校验通过的真实音频。
+    """真正并发多音源搜歌、带熔断防卡死并优先下载完整版真实音频。
 
     Returns:
         (matched_candidate, audio_bytes, audio_format, error_reason)
     """
+    t_start = time.monotonic()
     clean_song = _clean_text(song_name)
     clean_artist = _clean_text(artist)
     if not clean_song:
@@ -419,27 +567,23 @@ def _search_and_download_best_song_sync(
         else clean_song
     )
 
-    all_candidates: list[SongCandidate] = []
-    # 按曲库质量依次收集候选，若高优先音源已有极高匹配则照常合并排序，兼顾准确度与可用率。
-    source_runners = [
-        ("vkeys_qq", lambda: _search_vkeys_sync("tencent", search_query, clean_artist, limit=5)),
-        ("vkeys_wy", lambda: _search_vkeys_sync("netease", search_query, clean_artist, limit=5)),
-        ("netease_direct", lambda: _search_netease_direct_sync(search_query, clean_artist, limit=4)),
-        ("kuwo", lambda: _search_kuwo_sync(search_query, clean_artist, limit=4)),
+    def _score_list(cands: list[SongCandidate]) -> list[SongCandidate]:
+        for c in cands:
+            s1 = score_song_candidate(clean_song, clean_artist, c.title, c.artist)
+            s2 = score_song_candidate(search_query, clean_artist, c.title, c.artist)
+            c.score = max(s1, s2)
+        return cands
+
+    # 快源（网易云直连 + 酷我）始终并发执行；vkeys 未熔断时一并并发，超时自动跳过不拖后腿。
+    runners: list[tuple[str, str, object]] = [
+        ("netease_direct", "", lambda: _score_list(_search_netease_direct_sync(search_query, clean_artist, limit=5))),
+        ("kuwo", "", lambda: _score_list(_search_kuwo_sync(search_query, clean_artist, limit=5))),
     ]
-    tried_sources: list[str] = []
-    for src_name, fn in source_runners:
-        tried_sources.append(src_name)
-        try:
-            cands = fn()
-            # 用纯歌名再核对一次综合匹配分（避免搜 "歌手 歌名" 时把纯歌名拉低）。
-            for c in cands:
-                s1 = score_song_candidate(clean_song, clean_artist, c.title, c.artist)
-                s2 = score_song_candidate(search_query, clean_artist, c.title, c.artist)
-                c.score = max(s1, s2)
-            all_candidates.extend(cands)
-        except Exception:
-            continue
+    if not _is_source_cooled_down("vkeys"):
+        runners.append(("vkeys_qq", "vkeys", lambda: _score_list(_search_vkeys_sync("tencent", search_query, clean_artist, limit=5))))
+        runners.append(("vkeys_wy", "vkeys", lambda: _score_list(_search_vkeys_sync("netease", search_query, clean_artist, limit=5))))
+
+    all_candidates = _run_parallel_sources_sync(runners, max_wait_sec=6.0, fast_wait_sec=3.0)
 
     # 过滤掉明显不相关的低分候选（绝不乱发毫不相干的野歌）。
     min_score = 0.48
@@ -452,14 +596,18 @@ def _search_and_download_best_song_sync(
             f"在多个音源里没有找到与「{search_query}」可靠匹配的歌曲（避免乱放不相关曲目）。",
         )
 
-    # 优先高匹配分，同分优先 QQ/网易云正版音源。
+    # 优先高匹配分，同分优先正版/高清曲库。
     source_rank = {"vkeys_qq": 0, "vkeys_wy": 1, "netease_direct": 2, "kuwo": 3}
     qualified.sort(key=lambda c: (-c.score, source_rank.get(c.source, 9)))
 
-    # 逐个尝试前 6 个最匹配候选，直到真正下载并通过严格音频头+大小校验。
+    # 逐个尝试前 6 个最匹配候选（总预算控制在 28 秒内），优先拿到完整版音频（>=750KB），短试听片段作为兜底。
     seen_keys: set[tuple[str, str]] = set()
     tried_count = 0
+    short_fallback: tuple[SongCandidate, bytes, str] | None = None
+
     for cand in qualified:
+        if time.monotonic() - t_start > 28.0:
+            break
         key = (cand.source, cand.song_id or cand.mid)
         if key in seen_keys:
             continue
@@ -468,19 +616,42 @@ def _search_and_download_best_song_sync(
         if tried_count > 6:
             break
 
-        audio_url = cand.audio_url
-        if not audio_url:
-            if cand.source in ("vkeys_qq", "vkeys_wy"):
-                audio_url = _resolve_vkeys_audio_url_sync(cand)
-            elif cand.source == "kuwo":
-                audio_url = _resolve_kuwo_audio_url_sync(cand)
-        if not audio_url:
-            continue
-        cand.audio_url = audio_url
+        # 收集当前候选的音频直链尝试列表（网易云支持多路 Meting 镜像 + 官方外链）。
+        url_attempts: list[tuple[str, str]] = []
+        if cand.audio_url:
+            url_attempts.append(("", cand.audio_url))
+        if cand.source == "netease_direct":
+            for m_key, m_url in _netease_audio_mirrors(cand.song_id):
+                if m_url != cand.audio_url:
+                    url_attempts.append((m_key, m_url))
+        elif cand.source in ("vkeys_qq", "vkeys_wy"):
+            u = _resolve_vkeys_audio_url_sync(cand)
+            if u:
+                url_attempts.append(("vkeys", u))
+        elif cand.source == "kuwo":
+            u = _resolve_kuwo_audio_url_sync(cand)
+            if u:
+                url_attempts.append(("", u))
 
-        audio_bytes, fmt = _download_verified_audio_sync(audio_url, timeout=20.0)
-        if audio_bytes and fmt:
-            return cand, audio_bytes, fmt, ""
+        for m_key, aurl in url_attempts:
+            if time.monotonic() - t_start > 28.0:
+                break
+            audio_bytes, fmt, net_err = _download_verified_audio_ex_sync(aurl, timeout=12.0)
+            if net_err and m_key:
+                _mark_source_failed(m_key, seconds=180.0)
+            if audio_bytes and fmt:
+                if m_key:
+                    _mark_source_ok(m_key)
+                cand.audio_url = aurl
+                # 确认完整曲目直接返回；若偏小疑似试听片段先暂存，再多看 1~2 个其他音源有无完整版。
+                if len(audio_bytes) >= FULL_TRACK_MIN_BYTES:
+                    return cand, audio_bytes, fmt, ""
+                if short_fallback is None or len(audio_bytes) > len(short_fallback[1]):
+                    short_fallback = (cand, audio_bytes, fmt)
+                break
+
+    if short_fallback is not None:
+        return short_fallback[0], short_fallback[1], short_fallback[2], ""
 
     best = qualified[0]
     return (
@@ -731,7 +902,7 @@ def clean_lrc_text(raw_lrc: str, *, max_chars: int = 1800) -> str:
 
 
 def _fetch_lyrics_sync(song_name: str, artist: str = "") -> tuple[SongCandidate | None, str]:
-    """多源查找歌曲歌词（优先网易云直连与 vkeys 网易云/QQ音乐歌词接口）。"""
+    """多源并发查找歌曲歌词（优先网易云官方与酷我直连，避免单源超时阻塞）。"""
     clean_song = _clean_text(song_name)
     clean_artist = _clean_text(artist)
     if not clean_song:
@@ -742,23 +913,23 @@ def _fetch_lyrics_sync(song_name: str, artist: str = "") -> tuple[SongCandidate 
         else clean_song
     )
 
-    cands: list[SongCandidate] = []
-    for fn in (
-        lambda: _search_netease_direct_sync(query, clean_artist, limit=4),
-        lambda: _search_vkeys_sync("netease", query, clean_artist, limit=4),
-        lambda: _search_vkeys_sync("tencent", query, clean_artist, limit=4),
-    ):
-        try:
-            found = fn()
-            for c in found:
-                c.score = max(
-                    score_song_candidate(clean_song, clean_artist, c.title, c.artist),
-                    score_song_candidate(query, clean_artist, c.title, c.artist),
-                )
-            cands.extend(found)
-        except Exception:
-            continue
+    def _score_list(found: list[SongCandidate]) -> list[SongCandidate]:
+        for c in found:
+            c.score = max(
+                score_song_candidate(clean_song, clean_artist, c.title, c.artist),
+                score_song_candidate(query, clean_artist, c.title, c.artist),
+            )
+        return found
 
+    runners: list[tuple[str, str, object]] = [
+        ("netease_direct", "", lambda: _score_list(_search_netease_direct_sync(query, clean_artist, limit=4))),
+        ("kuwo", "", lambda: _score_list(_search_kuwo_sync(query, clean_artist, limit=4))),
+    ]
+    if not _is_source_cooled_down("vkeys"):
+        runners.append(("vkeys_wy", "vkeys", lambda: _score_list(_search_vkeys_sync("netease", query, clean_artist, limit=4))))
+        runners.append(("vkeys_qq", "vkeys", lambda: _score_list(_search_vkeys_sync("tencent", query, clean_artist, limit=4))))
+
+    cands = _run_parallel_sources_sync(runners, max_wait_sec=4.5, fast_wait_sec=2.5)
     qualified = [c for c in cands if c.score >= 0.48]
     if not qualified:
         return None, ""
@@ -777,23 +948,35 @@ def _fetch_lyrics_sync(song_name: str, artist: str = "") -> tuple[SongCandidate 
             j1 = _http_get_json_sync(
                 f"https://music.163.com/api/song/lyric?id={urllib.parse.quote(cand.song_id)}&lv=1&kv=1&tv=-1",
                 headers={"Referer": "https://music.163.com/"},
-                timeout=8.0,
+                timeout=5.0,
             )
             if isinstance(j1, dict):
                 raw_lrc = str((j1.get("lrc") or {}).get("lyric") or "")
-            # 2. vkeys 网易云歌词接口兜底
-            if not raw_lrc.strip():
+            # 2. vkeys 未熔断时作为兜底
+            if not raw_lrc.strip() and not _is_source_cooled_down("vkeys"):
                 j2 = _http_get_json_sync(
                     f"https://api.vkeys.cn/v2/music/netease/lyric?id={urllib.parse.quote(cand.song_id)}",
-                    timeout=8.0,
+                    timeout=5.0,
                 )
                 if isinstance(j2, dict) and j2.get("code") == 200:
                     raw_lrc = str((j2.get("data") or {}).get("lrc") or "")
-        elif cand.source == "vkeys_qq":
+        elif cand.source == "kuwo" and cand.song_id:
+            jk = _http_get_json_sync(
+                f"http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId={urllib.parse.quote(cand.song_id)}",
+                timeout=5.0,
+            )
+            lrc_list = ((jk.get("data") or {}).get("lrclist") or []) if isinstance(jk, dict) else []
+            if isinstance(lrc_list, list) and lrc_list:
+                raw_lrc = "\n".join(
+                    str(row.get("lineLyric") or "")
+                    for row in lrc_list
+                    if isinstance(row, dict) and row.get("lineLyric")
+                )
+        elif cand.source == "vkeys_qq" and not _is_source_cooled_down("vkeys"):
             param = f"mid={urllib.parse.quote(cand.mid)}" if cand.mid else f"id={urllib.parse.quote(cand.song_id)}"
             j3 = _http_get_json_sync(
                 f"https://api.vkeys.cn/v2/music/tencent/lyric?{param}",
-                timeout=8.0,
+                timeout=5.0,
             )
             if isinstance(j3, dict) and j3.get("code") == 200:
                 raw_lrc = str((j3.get("data") or {}).get("lrc") or "")

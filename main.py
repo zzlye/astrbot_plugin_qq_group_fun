@@ -30,6 +30,7 @@ from .group_admin import (
     READ_GROUP_MSGS_TOOL,
     READ_PRIVATE_MSGS_TOOL,
     RECALL_TOOL,
+    SCHEDULE_GROUP_TASK_TOOL,
     SEND_GROUP_MSG_TOOL,
     SEND_PRIVATE_MSG_TOOL,
     SEND_NOTICE_TOOL,
@@ -661,10 +662,11 @@ class QQGroupFunPlugin(Star):
 
     @filter.on_astrbot_loaded(priority=-20000)
     async def after_plugins_loaded(self):
-        """AstrNa 若加载顺序不同，插件就绪后再安装兼容。"""
+        """AstrNa 若加载顺序不同，插件就绪后再安装兼容并恢复准点定时群任务。"""
         if self._restore_astrna is None:
             self._restore_astrna = install_astrna_compat()
         self._ensure_active_reply_bridge()
+        self._get_group_admin().start_scheduled_tasks()
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=sys.maxsize)
     @filter.custom_filter(ModelReplyTrigger, priority=sys.maxsize)
@@ -1328,6 +1330,46 @@ class QQGroupFunPlugin(Star):
             image_urls=image_urls,
         )
 
+    @filter.llm_tool(name=SCHEDULE_GROUP_TASK_TOOL)
+    async def schedule_qq_group_task(
+        self,
+        event: AstrMessageEvent,
+        action: str = "add",
+        run_at: str = "",
+        group_id: str = "",
+        content: str = "",
+        at_all: bool = False,
+        send_notice: bool = False,
+        pinned: bool = False,
+        include_images: bool = False,
+        task_id: str = "",
+    ) -> str:
+        """为固定主人创建、查看或取消精确到秒的一次性 QQ 群定时任务（支持到点自动发送普通群消息、真正 @全体成员、发布群公告，或同一次同时 @全体成员 + 发群公告；重启不丢失，到点自动直连执行并私聊回报主人；仅固定主人可用）。
+
+        Args:
+            action(string): 操作类型："add"（新建准点定时任务，默认）、"list"（查看当前待执行定时任务）、"cancel"（取消任务）。
+            run_at(string): action='add' 时必填；目标触发时间，支持 "YYYY-MM-DD HH:MM:SS"、"YYYY-MM-DD HH:MM"、"1月1日0点"、"01-01 00:00"、"明天0点"、"今晚12点"、"00:00"、"5分钟后"、"30秒后" 等自然时间表达（跨年自动顺延至未来最近一次）。
+            group_id(string): 目标 QQ 群号或群名关键词（例如“游戏群”“交流群”）；私聊必填，群聊留空默认当前群。
+            content(string): 到点要发送的完整正文内容（务必原封不动传入主人的全部文案与换行，绝不要擅自删改缩写）。
+            at_all(boolean): 到点是否真正 @全体成员 并附上 content 正文，默认 false；主人要求艾特全体时设为 true。
+            send_notice(boolean): 到点是否同步把 content 发布为群公告，默认 false；主人要求同时发群公告时设为 true（可与 at_all=true 同时开启）。
+            pinned(boolean): 仅当 send_notice=true 且主人要求置顶公告时设为 true，默认 false。
+            include_images(boolean): 当主人附带或引用了图片并要求到点一起发出时设为 true，默认 false。
+            task_id(string): 仅 action='cancel' 时使用，填要取消的任务 ID，或填 "all" 清空全部待执行任务。
+        """
+        return await self._get_group_admin().execute_schedule_group_task(
+            event,
+            action=action,
+            run_at=run_at,
+            group_id=group_id,
+            content=content,
+            at_all=at_all,
+            send_notice=send_notice,
+            pinned=pinned,
+            include_images=include_images,
+            task_id=task_id,
+        )
+
     @filter.llm_tool(name=SUMMARY_TOOL)
     async def summarize_qq_group_chat(
         self,
@@ -1940,6 +1982,8 @@ class QQGroupFunPlugin(Star):
             to_remove.append(POKE_TOOL)
         if tools.get_tool(SEND_GROUP_MSG_TOOL) and not send_group_msg_available:
             to_remove.append(SEND_GROUP_MSG_TOOL)
+        if tools.get_tool(SCHEDULE_GROUP_TASK_TOOL) and not send_group_msg_available:
+            to_remove.append(SCHEDULE_GROUP_TASK_TOOL)
         if tools.get_tool(READ_GROUP_MSGS_TOOL) and not send_group_msg_available:
             to_remove.append(READ_GROUP_MSGS_TOOL)
         if tools.get_tool(SEND_PRIVATE_MSG_TOOL) and not send_group_msg_available:
@@ -2121,6 +2165,7 @@ class QQGroupFunPlugin(Star):
                     "（填入 group_id、message 以及可选 reply_message_id 与 at_target_qq/at_target_name；**支持直接转发高清原图与动图**：只要主人发了图片、引用了图片或要求把刚才发的图发到群里，传 include_images=true 即可原图发出并可同时艾特对方，纯发图时 message 可留空，严禁说“只能发文字/图片带不过去”！仅当固定主人明确要求在群里 @全体成员 时才传 at_target_qq='all'，若本群已调用 mention_qq_group_all 则勿重复发送）。"
                     "3. 当固定主人让你给某个 QQ 号或群友发私信（文字或图片，如“给 123456 私信问他……”“把这张图私信发给某某”）时，直接调用 send_qq_private_message"
                     "（需要发图片时传 include_images=true，不要用通用 send_message_to_user 去猜 session 前缀）；主人问“他回你私信了吗/看看和某某的私聊记录/他私信撤回了什么”时调用 read_qq_private_messages 查看（会自动合并展示对方已撤回的私信原内容与图片，也可调用 query_qq_recalled_messages 且留空或传 group_id='私聊' 专查私聊撤回）。"
+                    "4. 当固定主人要求在未来的某个具体时间点（如“1月1日0点”“今晚12点”“明天9点”“5分钟后”）到某群发消息、@全体成员或发群公告时，必须调用原生准点工具 schedule_qq_group_task(action='add', ...)（严禁使用通用 cron 工具，因为通用 cron 没有 QQ 群管身份与连接！）；要把主人的完整文案原封不动传给 content，同时要艾特全体和发群公告时把 at_all=true 与 send_notice=true 一起设为 true；查看或取消已定定时任务分别传 action='list' / action='cancel'。"
                 )
                 setattr(request, sgm_marker, True)
 

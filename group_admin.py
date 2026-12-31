@@ -4,7 +4,7 @@ import asyncio
 import base64
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 import hashlib
 import html
@@ -81,6 +81,7 @@ SEND_GROUP_MSG_TOOL = "send_qq_group_message"
 READ_GROUP_MSGS_TOOL = "read_qq_group_messages"
 SEND_PRIVATE_MSG_TOOL = "send_qq_private_message"
 READ_PRIVATE_MSGS_TOOL = "read_qq_private_messages"
+SCHEDULE_GROUP_TASK_TOOL = "schedule_qq_group_task"
 ADMIN_TOOLS = (
     BAN_TOOL,
     WHOLE_BAN_TOOL,
@@ -97,6 +98,183 @@ ADMIN_RESULT_KEY = "_qqfun_admin_last_result"
 DELIVERED_REPLY_KEY = "_qqfun_delivered_reply"
 EXECUTED_OPS_KEY = "_qqfun_executed_ops"
 MAX_WRITE_OPS_PER_TURN = 8
+
+
+def parse_schedule_run_at(
+    raw_time: str, *, now: datetime | None = None
+) -> tuple[float | None, str]:
+    """解析中文或标准日期时间为未来时间戳（支持跨年自动顺延，如 12月31日写 1月1日0点 -> 次年 01-01 00:00:00）。"""
+    now_dt = now or datetime.now()
+    s = str(raw_time or "").strip()
+    if not s:
+        return None, "未提供触发时间，请填写如 2027-01-01 00:00:00、1月1日0点 或 5分钟后。"
+
+    # 归一化常见中文标点与跨年口语表达。
+    s = (
+        s.replace("：", ":")
+        .replace("\u3000", " ")
+        .replace("零点", "0点")
+        .replace("零时", "0时")
+        .replace("午夜", "0点")
+        .replace("元旦", "1月1日")
+        .replace("跨年", "1月1日")
+    )
+    s = re.sub(r"^(?:在|于|到)\s*", "", s).strip()
+
+    # 1. 相对时间：N秒后 / N分钟后 / N小时后
+    m_rel = re.match(
+        r"^(\d+)\s*(秒钟?|s|sec|分钟?|分|min|小时|钟头|h|hr)\s*(?:后|以后|之后)?$",
+        s,
+        re.I,
+    )
+    if m_rel:
+        val = int(m_rel.group(1))
+        unit = m_rel.group(2).lower()
+        if val <= 0:
+            return None, "相对定时时长必须大于 0。"
+        if unit.startswith(("秒", "s")):
+            target = now_dt + timedelta(seconds=val)
+        elif unit.startswith(("分", "m")):
+            target = now_dt + timedelta(minutes=val)
+        else:
+            target = now_dt + timedelta(hours=val)
+        if (target - now_dt).total_seconds() > 366 * 86400:
+            return None, "定时跨度超过 1 年，请核对时长。"
+        return target.timestamp(), ""
+
+    def _parse_hms(
+        period: str, h_str: str, m_str: str | None, s_str: str | None, half_str: str | None
+    ) -> tuple[int, int, int, int] | None:
+        hour = int(h_str)
+        if half_str == "半":
+            minute = 30
+        elif m_str is not None and m_str != "":
+            minute = int(m_str)
+        else:
+            minute = 0
+        second = int(s_str) if (s_str is not None and s_str != "") else 0
+        extra_days = 0
+        if period in ("下午", "晚上", "今晚", "明晚"):
+            if 1 <= hour <= 11:
+                hour += 12
+            elif hour == 12:
+                hour = 0
+                extra_days += 1
+        elif period == "中午":
+            if 1 <= hour <= 10:
+                hour += 12
+        if hour == 24 and minute == 0 and second == 0:
+            hour = 0
+            extra_days += 1
+        if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+            return None
+        return hour, minute, second, extra_days
+
+    candidate: datetime | None = None
+
+    # 2. 完整年月日 + 时分秒（如 2027-01-01 00:00:00 / 2027年1月1日0点）
+    m_full = re.match(
+        r"^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?\s*(?:[T\s]+)?(凌晨|早上|上午|中午|下午|晚上)?\s*(\d{1,2})(?:[:点时](\d{1,2})(?:[:分](\d{1,2})秒?)?|[点时](半|整)?)?$",
+        s,
+    )
+    if m_full:
+        year, month, day = int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))
+        hms = _parse_hms(
+            m_full.group(4) or "",
+            m_full.group(5),
+            m_full.group(6),
+            m_full.group(7),
+            m_full.group(8),
+        )
+        if hms is None:
+            return None, f"时间点无效：{raw_time}"
+        hour, minute, second, extra_days = hms
+        try:
+            candidate = datetime(year, month, day, hour, minute, second) + timedelta(days=extra_days)
+        except ValueError:
+            return None, f"日期无效：{raw_time}"
+
+    # 3. 月日 + 时分秒（省略年份时自动按未来最近一次推算，跨年自动+1年）
+    if candidate is None:
+        m_md = re.match(
+            r"^(今年|明年)?\s*(\d{1,2})[-/.月](\d{1,2})[日号]?\s*(?:[T\s]+)?(凌晨|早上|上午|中午|下午|晚上)?\s*(\d{1,2})(?:[:点时](\d{1,2})(?:[:分](\d{1,2})秒?)?|[点时](半|整)?)?$",
+            s,
+        )
+        if m_md:
+            year_kw = m_md.group(1) or ""
+            month, day = int(m_md.group(2)), int(m_md.group(3))
+            hms = _parse_hms(
+                m_md.group(4) or "",
+                m_md.group(5),
+                m_md.group(6),
+                m_md.group(7),
+                m_md.group(8),
+            )
+            if hms is None:
+                return None, f"时间点无效：{raw_time}"
+            hour, minute, second, extra_days = hms
+            base_year = now_dt.year + 1 if year_kw == "明年" else now_dt.year
+            try:
+                cand = datetime(base_year, month, day, hour, minute, second) + timedelta(days=extra_days)
+            except ValueError:
+                return None, f"日期无效：{raw_time}"
+            if not year_kw and cand <= now_dt:
+                try:
+                    cand = datetime(base_year + 1, month, day, hour, minute, second) + timedelta(days=extra_days)
+                except ValueError:
+                    return None, f"跨年日期无效：{raw_time}"
+            candidate = cand
+
+    # 4. 相对日期（今天/今晚/明天/后天/无日期）+ 时刻（如 00:00 / 明天0点 / 今晚12点）
+    if candidate is None:
+        m_day = re.match(
+            r"^(今天|今日|今晚|明天|明日|明早|明晚|后天|大后天)?\s*(凌晨|早上|上午|中午|下午|晚上)?\s*(\d{1,2})(?:[:点时](\d{1,2})(?:[:分](\d{1,2})秒?)?|[点时](半|整)?)$",
+            s,
+        )
+        if m_day:
+            day_kw = m_day.group(1) or ""
+            period = m_day.group(2) or ("晚上" if day_kw in ("今晚", "明晚") else "")
+            hms = _parse_hms(
+                period,
+                m_day.group(3),
+                m_day.group(4),
+                m_day.group(5),
+                m_day.group(6),
+            )
+            if hms is None:
+                return None, f"时间点无效：{raw_time}"
+            hour, minute, second, extra_days = hms
+            day_offsets = {
+                "明天": 1,
+                "明日": 1,
+                "明早": 1,
+                "明晚": 1,
+                "后天": 2,
+                "大后天": 3,
+            }
+            offset = day_offsets.get(day_kw, 0) + extra_days
+            base_day = now_dt.replace(hour=hour, minute=minute, second=second, microsecond=0)
+            cand = base_day + timedelta(days=offset)
+            # 未显式指定明天且时刻已过（如 23:55 说 "00:00" 或 "今晚0点"），顺延到次日。
+            if day_kw in ("", "今晚") and cand <= now_dt:
+                cand = cand + timedelta(days=1)
+            candidate = cand
+
+    if candidate is None:
+        return (
+            None,
+            f"无法解析时间「{raw_time}」，请使用如 2027-01-01 00:00:00、1月1日0点、明天0点 或 5分钟后。",
+        )
+
+    ts = candidate.timestamp()
+    if ts <= now_dt.timestamp() - 2.0:
+        return (
+            None,
+            f"目标时间 {candidate.strftime('%Y-%m-%d %H:%M:%S')} 已经过去了，请指定一个未来的时间点。",
+        )
+    if ts - now_dt.timestamp() > 366 * 86400:
+        return None, "定时跨度超过 1 年，请核对年份和日期。"
+    return ts, ""
 
 
 async def load_default_persona_prompt(context, umo: str) -> str:
@@ -1760,8 +1938,27 @@ class GroupAdminService:
         self._owner_forwarded_notices: deque[dict] = deque(maxlen=15)
         # 缓存主人近期在私聊/群聊发出的原图引用（5 分钟有效），支持先发图、下一句再要求转发到群或私信。
         self._recent_sender_images: dict[tuple[str, str], tuple[float, list[str]]] = {}
+        # 缓存最近一次可用的 OneBot/NapCat 客户端句柄及准点定时群任务状态。
+        self._last_qq_bot = None
+        self._scheduled_tasks: dict[str, dict] = {}
+        self._scheduled_timers: dict[str, asyncio.Task] = {}
+        self._scheduled_tasks_loaded = False
+        self._scheduled_tasks_path = self._resolve_scheduled_tasks_path()
         self.recall_archive = RecallArchiveService(config)
         self.ad_offenses = AdOffenseStore(config)
+
+    def _resolve_scheduled_tasks_path(self) -> Path | None:
+        """定位准点定时群任务的持久化文件；单测指定 :memory: 时仅保留内存态。"""
+        override = self.config.get("_scheduled_tasks_storage_path")
+        if isinstance(override, str):
+            val = override.strip()
+            if val == ":memory:":
+                return None
+            if val:
+                return Path(val)
+        if self._private_inbox_dir is None:
+            return None
+        return self._private_inbox_dir / "scheduled_tasks.json"
 
     def _resolve_private_inbox_dir(self) -> Path | None:
         """定位私信与私聊撤回持久化目录；单测配置为 :memory: 时仅保留在内存中。"""
@@ -8224,9 +8421,502 @@ class GroupAdminService:
             logger.warning("[Q群趣味插件] 自动巡检生成自然回复失败：%s", type(error).__name__)
             return fallback
 
+    def _resolve_live_qq_bot(self):
+        """获取当前在线的 aiocqhttp/OneBot 客户端句柄（优先缓存，重启后自动回退扫描平台适配器）。"""
+        if self._last_qq_bot is not None and hasattr(self._last_qq_bot, "call_action"):
+            return self._last_qq_bot
+        pm = getattr(self.context, "platform_manager", None)
+        getter = getattr(pm, "get_insts", None)
+        if callable(getter):
+            try:
+                for inst in getter() or ():
+                    meta_fn = getattr(inst, "meta", None)
+                    meta = meta_fn() if callable(meta_fn) else None
+                    pname = str(getattr(meta, "name", "") or "").lower()
+                    cls_name = type(inst).__name__.lower()
+                    if pname == "aiocqhttp" or "aiocqhttp" in cls_name:
+                        get_client = getattr(inst, "get_client", None)
+                        client = get_client() if callable(get_client) else getattr(inst, "bot", None)
+                        if client is not None and hasattr(client, "call_action"):
+                            self._last_qq_bot = client
+                            return client
+            except Exception:
+                pass
+        return None
+
+    def _ensure_scheduled_tasks_loaded(self) -> None:
+        """首次访问时从磁盘恢复待执行的准点定时群任务，确保重启后依然准时触发。"""
+        if self._scheduled_tasks_loaded:
+            return
+        self._scheduled_tasks_loaded = True
+        if self._scheduled_tasks_path is None or not self._scheduled_tasks_path.exists():
+            return
+        try:
+            raw = json.loads(self._scheduled_tasks_path.read_text(encoding="utf-8"))
+        except Exception as error:
+            logger.warning("[Q群趣味插件] 读取定时群任务文件失败：%s", type(error).__name__)
+            return
+        items = raw.get("tasks") if isinstance(raw, dict) else None
+        if not isinstance(items, list):
+            return
+        now = time.time()
+        dirty = False
+        for item in items:
+            if not isinstance(item, dict):
+                dirty = True
+                continue
+            tid = str(item.get("task_id") or "").strip()
+            gid = normalize_qq(item.get("group_id"))
+            try:
+                run_at_ts = float(item.get("run_at_ts") or 0)
+            except (TypeError, ValueError):
+                dirty = True
+                continue
+            if not tid or not gid or run_at_ts <= 0:
+                dirty = True
+                continue
+            # 重启跨过触发点超过 2 分钟视为已过期，自动清理避免旧任务突兀误发。
+            if run_at_ts < now - 120.0:
+                dirty = True
+                continue
+            self._scheduled_tasks[tid] = item
+        if dirty:
+            self._save_scheduled_tasks()
+
+    def _save_scheduled_tasks(self) -> None:
+        """将当前待执行定时群任务原子写入磁盘。"""
+        if self._scheduled_tasks_path is None:
+            return
+        try:
+            self._scheduled_tasks_path.parent.mkdir(parents=True, exist_ok=True)
+            ordered = sorted(
+                self._scheduled_tasks.values(),
+                key=lambda x: float(x.get("run_at_ts") or 0.0),
+            )
+            payload = {"version": 1, "tasks": ordered}
+            tmp_path = self._scheduled_tasks_path.with_suffix(".json.tmp")
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self._scheduled_tasks_path)
+        except Exception as error:
+            logger.warning("[Q群趣味插件] 保存定时群任务失败：%s", type(error).__name__)
+
+    def _arm_scheduled_timer(self, task_id: str) -> None:
+        """为指定定时群任务启动异步等待协程。"""
+        existing = self._scheduled_timers.get(task_id)
+        if existing is not None and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        t = loop.create_task(self._run_scheduled_task(task_id))
+        self._scheduled_timers[task_id] = t
+        t.add_done_callback(lambda _f, tid=task_id: self._scheduled_timers.pop(tid, None))
+
+    def start_scheduled_tasks(self) -> None:
+        """插件就绪后恢复并启动所有尚未过期的准点定时群任务。"""
+        self._ensure_scheduled_tasks_loaded()
+        for tid in list(self._scheduled_tasks.keys()):
+            self._arm_scheduled_timer(tid)
+        if self._scheduled_tasks:
+            logger.info(
+                "[Q群趣味插件] 已恢复 %s 个待执行的准点定时群任务",
+                len(self._scheduled_tasks),
+            )
+
+    async def _run_scheduled_task(self, task_id: str) -> None:
+        """按 wall-clock 分段休眠防时钟漂移，到点直连 NapCat 执行群发/@全体/群公告并私聊回报主人。"""
+        try:
+            while True:
+                rec = self._scheduled_tasks.get(task_id)
+                if rec is None:
+                    return
+                delay = float(rec.get("run_at_ts") or 0.0) - time.time()
+                if delay <= 0:
+                    break
+                await asyncio.sleep(min(delay, 15.0))
+        except asyncio.CancelledError:
+            return
+
+        rec = self._scheduled_tasks.pop(task_id, None)
+        self._save_scheduled_tasks()
+        if rec is None:
+            return
+
+        gid = normalize_qq(rec.get("group_id"))
+        group_label = str(rec.get("group_label") or f"群 {gid}")
+        content = str(rec.get("content") or "")
+        at_all = bool(rec.get("at_all", False))
+        send_notice = bool(rec.get("send_notice", False))
+        pinned = bool(rec.get("pinned", False))
+        image_b64s = [
+            str(x) for x in (rec.get("image_b64s") or [])
+            if isinstance(x, str) and x
+        ][:4]
+        owner_qq = normalize_qq(rec.get("owner_qq") or self.config.get("owner_qq", ""))
+        run_at_str = str(rec.get("run_at_str") or "")
+
+        # 若恰逢刚重启，等待最多 10 秒让 aiocqhttp 客户端完成握手。
+        bot = self._resolve_live_qq_bot()
+        for _ in range(5):
+            if bot is not None:
+                break
+            await asyncio.sleep(2.0)
+            bot = self._resolve_live_qq_bot()
+
+        if bot is None or not gid:
+            logger.error(
+                "[Q群趣味插件] 定时群任务执行失败（QQ客户端离线）：id=%s group=%s",
+                task_id,
+                gid,
+            )
+            return
+
+        face_on = bool(self.config.get("qq_face_enabled", True))
+        face_max = bounded_int(self.config.get("qq_face_max_per_reply", 2), 1, 5, 2)
+
+        def _build_text_segs(raw_text: str) -> list[dict]:
+            if not raw_text:
+                return []
+            if face_on:
+                parsed, _ = parse_qq_face_segments(raw_text, max_faces=face_max)
+                built = segments_to_onebot_message(parsed)
+                if isinstance(built, list) and built:
+                    return built
+            cleaned = strip_qq_face_tags(raw_text)
+            return [{"type": "text", "data": {"text": cleaned}}] if cleaned else []
+
+        results_summary: list[str] = []
+
+        # 1. 执行 @全体成员 消息（可选带图）
+        if at_all:
+            can_send_at_all = True
+            remain_err = ""
+            try:
+                rem = await asyncio.wait_for(
+                    bot.call_action(action="get_group_at_all_remain", group_id=int(gid)),
+                    timeout=5.0,
+                )
+                rem_data = rem.get("data", rem) if isinstance(rem, dict) else {}
+                if isinstance(rem_data, dict):
+                    if rem_data.get("can_at_all") is False:
+                        can_send_at_all = False
+                        remain_err = "机器人不是本群管理员或无权限艾特全体"
+                    elif (
+                        rem_data.get("remain_at_all_count_for_group") == 0
+                        or rem_data.get("remain_at_all_count_for_uin") == 0
+                    ):
+                        can_send_at_all = False
+                        remain_err = "今日 @全体成员 剩余次数已用完"
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+            if not can_send_at_all:
+                results_summary.append(f"@全体成员失败（{remain_err}）")
+            else:
+                segs: list[dict] = [{"type": "at", "data": {"qq": "all"}}]
+                if content:
+                    segs.append({"type": "text", "data": {"text": " "}})
+                    segs.extend(_build_text_segs(content))
+                for b64 in image_b64s:
+                    segs.append({"type": "image", "data": {"file": b64}})
+                try:
+                    res = await asyncio.wait_for(
+                        bot.call_action(action="send_group_msg", group_id=int(gid), message=segs),
+                        timeout=15.0,
+                    )
+                    if isinstance(res, dict) and (
+                        res.get("status") == "failed"
+                        or (res.get("retcode") is not None and res.get("retcode") != 0)
+                    ):
+                        err = extract_action_error_text(res) or "接口返回失败"
+                        results_summary.append(f"@全体成员失败（{err[:80]}）")
+                    else:
+                        results_summary.append("已成功 @全体成员并发送正文")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    results_summary.append(
+                        f"@全体成员异常（{(extract_action_error_text(error) or type(error).__name__)[:80]}）"
+                    )
+
+        # 2. 执行发布群公告（可选置顶与配图）
+        if send_notice:
+            notice_text = strip_qq_face_tags(content) or content
+            kwargs: dict = {"group_id": int(gid), "content": notice_text}
+            if pinned:
+                kwargs["pinned"] = 1
+            if image_b64s:
+                kwargs["image"] = image_b64s[0]
+            try:
+                res = await asyncio.wait_for(
+                    bot.call_action(action="_send_group_notice", **kwargs),
+                    timeout=15.0,
+                )
+                if isinstance(res, dict) and (
+                    res.get("status") == "failed"
+                    or (res.get("retcode") is not None and res.get("retcode") != 0)
+                ):
+                    err = extract_action_error_text(res) or "接口返回失败"
+                    results_summary.append(f"发布群公告失败（{err[:80]}）")
+                else:
+                    self._notice_cache.pop(gid, None)
+                    results_summary.append(
+                        "已成功发布置顶群公告" if pinned else "已成功发布群公告"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                results_summary.append(
+                    f"发布群公告异常（{(extract_action_error_text(error) or type(error).__name__)[:80]}）"
+                )
+
+        # 3. 既非 @全体 也非群公告时，作为普通准点群消息发出
+        if not at_all and not send_notice:
+            segs = _build_text_segs(content)
+            for b64 in image_b64s:
+                segs.append({"type": "image", "data": {"file": b64}})
+            try:
+                res = await asyncio.wait_for(
+                    bot.call_action(action="send_group_msg", group_id=int(gid), message=segs),
+                    timeout=15.0,
+                )
+                if isinstance(res, dict) and (
+                    res.get("status") == "failed"
+                    or (res.get("retcode") is not None and res.get("retcode") != 0)
+                ):
+                    err = extract_action_error_text(res) or "接口返回失败"
+                    results_summary.append(f"群消息发送失败（{err[:80]}）")
+                else:
+                    results_summary.append("已准点发送群消息")
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                results_summary.append(
+                    f"群消息发送异常（{(extract_action_error_text(error) or type(error).__name__)[:80]}）"
+                )
+
+        summary_line = "；".join(results_summary) or "执行完毕"
+        logger.info(
+            "[Q群趣味插件] 准点定时群任务触发完成：id=%s group=%s(%s) scheduled=%s result=%s",
+            task_id,
+            group_label,
+            gid,
+            run_at_str,
+            summary_line,
+        )
+
+        # 执行完成后第一时间私聊向固定主人回报执行结果。
+        if owner_qq:
+            receipt = (
+                f"【定时群任务已执行】任务ID：{task_id}\n"
+                f"预定时间：{run_at_str}\n"
+                f"目标群：{group_label}（{gid}）\n"
+                f"执行结果：{summary_line}"
+            )
+            try:
+                await asyncio.wait_for(
+                    bot.call_action(
+                        action="send_private_msg",
+                        user_id=int(owner_qq),
+                        message=receipt,
+                    ),
+                    timeout=10.0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.warning("[Q群趣味插件] 定时任务回报主人私聊失败：%s", type(error).__name__)
+
+    async def execute_schedule_group_task(
+        self,
+        event,
+        action: str = "add",
+        run_at: str = "",
+        group_id: str = "",
+        content: str = "",
+        at_all: bool = False,
+        send_notice: bool = False,
+        pinned: bool = False,
+        include_images: bool = False,
+        task_id: str = "",
+    ) -> str:
+        """创建、查看或取消一次性准点 QQ 群定时任务（支持普通群发、@全体成员与发布群公告单发或组合；仅固定主人可用）。"""
+        if event.get_platform_name() != "aiocqhttp":
+            return "当前不是 QQ 平台，无法操作 QQ 群定时任务。"
+        owner_qq = normalize_qq(self.config.get("owner_qq", ""))
+        identity = await resolve_verified_identity(event, owner_qq)
+        if not (identity.verified and identity.is_owner):
+            return "权限不足：设置或管理准点定时群发/@全体/群公告任务仅限固定主人使用，已拒绝执行。"
+        current_gid = normalize_qq(event.get_group_id())
+        if not current_gid and not self.config.get("private_control_enabled", True):
+            return "主人私聊远程遥控功能当前已关闭，无法在私聊设置定时群任务。"
+
+        bot = getattr(event, "bot", None)
+        if bot is not None and hasattr(bot, "call_action"):
+            self._last_qq_bot = bot
+
+        self._ensure_scheduled_tasks_loaded()
+        act = str(action or "add").strip().lower()
+
+        if act in ("list", "show", "ls", "查看"):
+            if not self._scheduled_tasks:
+                return "当前没有任何待执行的准点定时群任务。"
+            ordered = sorted(
+                self._scheduled_tasks.values(),
+                key=lambda x: float(x.get("run_at_ts") or 0.0),
+            )
+            lines = []
+            for rec in ordered:
+                modes = []
+                if rec.get("at_all"):
+                    modes.append("@全体成员")
+                if rec.get("send_notice"):
+                    modes.append("置顶群公告" if rec.get("pinned") else "群公告")
+                if not modes:
+                    modes.append("普通群消息")
+                prev = _sanitize_inline_text(str(rec.get("content") or ""), 45)
+                lines.append(
+                    f"- ID:{rec['task_id']} | {rec.get('run_at_str')} | "
+                    f"{rec.get('group_label')}({rec.get('group_id')}) | "
+                    f"{'+'.join(modes)} | 内容：{prev}"
+                )
+            return f"当前共有 {len(lines)} 个待执行定时群任务：\n" + "\n".join(lines)
+
+        if act in ("cancel", "delete", "remove", "del", "取消", "删除"):
+            tid_raw = str(task_id or "").strip()
+            if tid_raw.lower() in ("all", "全部", "清空"):
+                cnt = len(self._scheduled_tasks)
+                for tid in list(self._scheduled_tasks.keys()):
+                    t = self._scheduled_timers.pop(tid, None)
+                    if t is not None:
+                        t.cancel()
+                self._scheduled_tasks.clear()
+                self._save_scheduled_tasks()
+                return f"已取消全部 {cnt} 个待执行的定时群任务。"
+            if tid_raw and tid_raw in self._scheduled_tasks:
+                rec = self._scheduled_tasks.pop(tid_raw)
+                t = self._scheduled_timers.pop(tid_raw, None)
+                if t is not None:
+                    t.cancel()
+                self._save_scheduled_tasks()
+                return (
+                    f"已取消定时任务 {tid_raw}（原定 {rec.get('run_at_str')} 在 "
+                    f"{rec.get('group_label')}({rec.get('group_id')}) 执行）。"
+                )
+            if not tid_raw and len(self._scheduled_tasks) == 1:
+                only_id, rec = next(iter(self._scheduled_tasks.items()))
+                self._scheduled_tasks.pop(only_id, None)
+                t = self._scheduled_timers.pop(only_id, None)
+                if t is not None:
+                    t.cancel()
+                self._save_scheduled_tasks()
+                return (
+                    f"已取消唯一的待执行定时任务 {only_id}（原定 {rec.get('run_at_str')} 在 "
+                    f"{rec.get('group_label')}({rec.get('group_id')}) 执行）。"
+                )
+            return "未找到对应 ID 的待执行定时任务；可先传 action='list' 查看任务 ID，或传 task_id='all' 全部取消。"
+
+        if act not in ("add", "create", "set", "创建", "定时"):
+            return f"不支持的操作类型「{act}」，请传 add / list / cancel。"
+
+        run_at_ts, time_err = parse_schedule_run_at(run_at)
+        if run_at_ts is None:
+            return f"定时时间解析失败：{time_err}"
+
+        ok_g, gid, group_label, _, _, err_sum, _ = await self._resolve_operation_group(
+            event,
+            identity,
+            group_id,
+            group_whitelist_mode="",
+            allow_cross_group_in_group=True,
+        )
+        if not ok_g:
+            return err_sum
+
+        body = str(content or "").replace("\r\n", "\n").strip()[:4000]
+        attached_imgs: list[str] = []
+        if include_images or not body:
+            attached_imgs = await self.collect_outbound_images(
+                event,
+                max_count=4,
+                allow_recent_fallback=bool(include_images),
+            )
+        if not body and not attached_imgs:
+            return "未提供到点要发送的正文内容或图片，尚未创建定时任务。"
+
+        # 防同轮或误重发创建完全重复的任务。
+        sig = hashlib.sha256(
+            f"{gid}|{int(run_at_ts)}|{bool(at_all)}|{bool(send_notice)}|{body}".encode("utf-8")
+        ).hexdigest()[:16]
+        for existing in self._scheduled_tasks.values():
+            if existing.get("sig") == sig:
+                return (
+                    f"相同的定时任务已经登记过了（任务ID：{existing['task_id']}，"
+                    f"将在 {existing.get('run_at_str')} 对 {group_label}({gid}) 执行），无需重复添加。"
+                )
+
+        run_at_str = datetime.fromtimestamp(run_at_ts).strftime("%Y-%m-%d %H:%M:%S")
+        tid = hashlib.sha256(f"{gid}:{run_at_ts}:{time.time_ns()}".encode("utf-8")).hexdigest()[:8]
+        rec = {
+            "task_id": tid,
+            "sig": sig,
+            "group_id": gid,
+            "group_label": group_label,
+            "owner_qq": owner_qq,
+            "run_at_ts": run_at_ts,
+            "run_at_str": run_at_str,
+            "content": body,
+            "at_all": bool(at_all),
+            "send_notice": bool(send_notice),
+            "pinned": bool(pinned),
+            "image_b64s": attached_imgs,
+            "created_at": time.time(),
+        }
+        self._scheduled_tasks[tid] = rec
+        self._save_scheduled_tasks()
+        self._arm_scheduled_timer(tid)
+
+        modes = []
+        if at_all:
+            modes.append("@全体成员发送正文")
+        if send_notice:
+            modes.append("发布置顶群公告" if pinned else "发布群公告")
+        if not modes:
+            modes.append("发送群消息")
+        if attached_imgs:
+            modes.append(f"附带 {len(attached_imgs)} 张图片")
+
+        wait_sec = max(1, int(round(run_at_ts - time.time())))
+        wait_desc = format_duration_cn(wait_sec)
+        logger.info(
+            "[Q群趣味插件] 已创建准点定时群任务：id=%s group=%s(%s) run_at=%s modes=%s len=%s",
+            tid,
+            group_label,
+            gid,
+            run_at_str,
+            "+".join(modes),
+            len(body),
+        )
+        return (
+            f"已成功设定准点定时任务（任务ID：{tid}）！\n"
+            f"- 触发时间：{run_at_str}（距现在约 {wait_desc}）\n"
+            f"- 目标群：{group_label}（{gid}）\n"
+            f"- 执行动作：{' + '.join(modes)}\n"
+            f"- 正文字数：{len(body)} 字（已完整保存，重启不丢失；到点会自动执行并第一时间私聊回报主人）。"
+        )
+
     async def close(self):
-        """插件卸载时取消后台巡检任务并清理内存状态。"""
+        """插件卸载时取消后台巡检与定时等待协程并清理内存状态。"""
         for task in list(self._patrol_tasks):
             task.cancel()
         self._patrol_tasks.clear()
+        for task in list(self._scheduled_timers.values()):
+            task.cancel()
+        self._scheduled_timers.clear()
         await self.recall_archive.close()
