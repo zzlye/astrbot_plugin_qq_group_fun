@@ -1923,6 +1923,7 @@ class GroupAdminService:
         self._patrol_tasks: set[asyncio.Task] = set()
         self._known_names: dict[str, str] = {}
         self._member_list_cache: dict[str, tuple[float, list[dict]]] = {}
+        self._bot_role_cache: dict[str, tuple[float, str]] = {}
         self._notice_cache: dict[str, tuple[float, list[dict]]] = {}
         self._summary_cooldowns: dict[str, float] = {}
         self._poke_cooldowns: dict[tuple[str, str], float] = {}
@@ -7191,8 +7192,45 @@ class GroupAdminService:
         )
         return f"{summary}{suffix}"
 
+    async def get_bot_group_role(
+        self, bot, group_id: str, bot_id: str, *, ttl_seconds: float = 45.0
+    ) -> str:
+        """带短缓存实时查询机器人自己在本群的身份（群主/管理员/普通成员），支持被设管理事件秒级刷新。"""
+        gid = normalize_qq(group_id)
+        bid = normalize_qq(bot_id)
+        if not gid or not bid:
+            return "unknown"
+        now = time.monotonic()
+        cached = self._bot_role_cache.get(gid)
+        if cached and now - cached[0] < ttl_seconds:
+            return cached[1]
+        if bot is None:
+            return cached[1] if cached else "unknown"
+        try:
+            info = await asyncio.wait_for(
+                bot.call_action(
+                    action="get_group_member_info",
+                    group_id=int(gid),
+                    user_id=int(bid),
+                    no_cache=True,
+                ),
+                timeout=1.5,
+            )
+            if isinstance(info, dict):
+                role = info.get("role")
+                if isinstance(role, str) and role in ("owner", "admin", "member"):
+                    if len(self._bot_role_cache) > 256:
+                        self._bot_role_cache.clear()
+                    self._bot_role_cache[gid] = (now, role)
+                    return role
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[Q群趣味插件] 查询机器人本群身份失败：%s", type(error).__name__)
+        return cached[1] if cached else "unknown"
+
     async def handle_group_notice_or_request(self, event) -> bool:
-        """统一处理 OneBot 加群申请自动审核、退群通知、群撤回留存与群聊戳一戳互动。"""
+        """统一处理 OneBot 加群申请自动审核、群管理变更同步、退群通知、群撤回留存与群聊戳一戳互动。"""
         raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
         if not isinstance(raw, dict):
             return False
@@ -7205,8 +7243,35 @@ class GroupAdminService:
                 return await self._handle_poke_notice(event, raw)
             if ntype == "group_recall":
                 return await self._handle_recall_notice(event, raw)
+            if ntype == "group_admin":
+                return self._handle_group_admin_notice(event, raw)
             return await self._handle_leave_notice(event, raw)
         return False
+
+    def _handle_group_admin_notice(self, event, raw: dict) -> bool:
+        """实时监听群管理员变动（设管理/撤管理），立刻刷新机器人自身身份与群成员列表缓存。"""
+        if callable(getattr(event, "should_call_llm", None)):
+            event.should_call_llm(False)
+        if callable(getattr(event, "stop_event", None)):
+            event.stop_event()
+
+        gid = normalize_qq(raw.get("group_id") or event.get_group_id())
+        uid = normalize_qq(raw.get("user_id"))
+        bot_id = normalize_qq(raw.get("self_id") or event.get_self_id())
+        sub = str(raw.get("sub_type") or "").strip().lower()
+        if not gid:
+            return True
+        # 无论谁被设/撤管理员，立刻作废群成员列表缓存，防止后续找人或权限判断读到旧角色。
+        self._member_list_cache.pop(gid, None)
+        if uid and bot_id and uid == bot_id and sub in ("set", "unset"):
+            new_role = "admin" if sub == "set" else "member"
+            self._bot_role_cache[gid] = (time.monotonic(), new_role)
+            logger.info(
+                "[Q群趣味插件] 实时感知机器人本群管理身份变更：group=%s role=%s",
+                gid,
+                new_role,
+            )
+        return True
 
     async def _handle_recall_notice(self, event, raw: dict) -> bool:
         """静默监听群撤回通知：对已开启撤回留存白名单的群持久化图文归档，不刷屏、不触发默认聊天。"""

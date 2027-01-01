@@ -2,6 +2,7 @@
 
 import asyncio
 from copy import copy
+from dataclasses import replace
 import os
 from pathlib import Path
 import random
@@ -2323,25 +2324,47 @@ class QQGroupFunPlugin(Star):
         recognize_roles = bool(self.config.get("recognize_group_roles", True))
         owner = self.config.get("owner_qq", "")
         identity = identify(event, owner, recognize_roles)
-        if (recognize_roles and identity.verified and identity.scene == "group"
-                and identity.group_role == "unknown"):
+        if recognize_roles and identity.verified and identity.scene == "group":
             bot = getattr(event, "bot", None)
+            bot_id = (
+                normalize_qq(event.get_self_id())
+                if callable(getattr(event, "get_self_id", None))
+                else ""
+            )
             if bot is not None:
-                try:
-                    info = await asyncio.wait_for(
-                        bot.call_action(
-                            action="get_group_member_info",
-                            group_id=int(identity.group_qq),
-                            user_id=int(identity.sender_qq),
-                            no_cache=True,
-                        ),
-                        timeout=1.5,
+                async def _query_sender_role():
+                    if identity.group_role != "unknown":
+                        return None
+                    try:
+                        return await asyncio.wait_for(
+                            bot.call_action(
+                                action="get_group_member_info",
+                                group_id=int(identity.group_qq),
+                                user_id=int(identity.sender_qq),
+                                no_cache=True,
+                            ),
+                            timeout=1.5,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        logger.debug("[Q群趣味插件] 群身份未确认：%s", type(error).__name__)
+                        return None
+
+                async def _query_bot_role():
+                    if not bot_id:
+                        return "unknown"
+                    return await self._get_group_admin().get_bot_group_role(
+                        bot, identity.group_qq, bot_id
                     )
-                    identity = apply_member_info(identity, info)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as error:
-                    logger.debug("[Q群趣味插件] 群身份未确认：%s", type(error).__name__)
+
+                sender_info, bot_role = await asyncio.gather(
+                    _query_sender_role(), _query_bot_role()
+                )
+                if sender_info is not None:
+                    identity = apply_member_info(identity, sender_info)
+                if bot_role in ("owner", "admin", "member"):
+                    identity = replace(identity, bot_group_role=bot_role)
         section = render_identity(identity, owner)
         request.system_prompt = (request.system_prompt or "") + section
         request._qq_chat_identity_section = section

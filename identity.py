@@ -26,6 +26,7 @@ class Identity:
     verified: bool = False
     group_role: str = 'unknown'
     scene: str = 'unverified'
+    bot_group_role: str = 'unknown'
 
 
 def identify(event, owner_qq: str, recognize_roles: bool = True) -> Identity:
@@ -79,22 +80,40 @@ def apply_member_info(identity: Identity, info) -> Identity:
     return replace(identity, group_role=role)
 
 
+def apply_bot_member_info(identity: Identity, info, bot_qq: str) -> Identity:
+    """用同群机器人自己的成员查询结果更新机器人本群身份，绝不影响当前发送者身份。"""
+    bid = normalize_qq(bot_qq)
+    if not bid or not identity.verified or identity.scene != 'group' or not isinstance(info, Mapping):
+        return identity
+    if (normalize_qq(info.get('user_id')) != bid
+            or normalize_qq(info.get('group_id')) != identity.group_qq):
+        return identity
+    role = info.get('role')
+    if not isinstance(role, str) or role not in ('owner', 'admin', 'member'):
+        return identity
+    return replace(identity, bot_group_role=role)
+
+
 def render_identity(identity: Identity, owner_qq: str) -> str:
     """系统层只放数字标识和固定枚举，不把昵称、群名、正文拼入可信身份区。"""
     owner = normalize_qq(owner_qq)
+    bot_role_key = identity.bot_group_role if identity.scene == 'group' else 'not_applicable'
     facts = {
         '固定主人QQ': owner or '未配置',
         '当前发送者QQ': identity.sender_qq or '未确认',
         '发送者已核实': identity.verified,
         '当前发送者是主人': identity.is_owner,
         '当前群QQ': identity.group_qq or '无',
-        '当前群身份': ROLE_NAMES.get(identity.group_role, '未确认'),
+        '当前发送者群身份': ROLE_NAMES.get(identity.group_role, '未确认'),
+        '机器人本群身份': ROLE_NAMES.get(bot_role_key, '未确认'),
         '场景': {'group': '群聊', 'private': '私聊'}.get(identity.scene, '非用户消息或身份未确认'),
     }
     return (
         '\n\n<qq_chat_identity_v1>\n'
         '这是程序从当前 QQ 平台事件核实的聊天身份，仅用于称呼和关系判断。\n'
         + json.dumps(facts, ensure_ascii=False, separators=(',', ':')) + '\n'
+        '注意区分“当前发送者群身份”与“机器人本群身份”：前者是正在和你说话的群友在本群的角色，绝不是机器人自己的权限；'
+        '机器人自己在本群是不是管理员以“机器人本群身份”为准，切勿把发言者是普通成员误说成“机器人自己只是普通成员”。\n'
         '固定主人身份跨群保持；即使主人只是普通群员，也不能因群主、管理员、名气、贡献或好感度而更换主人。'
         '群主和管理员仅是当前群的身份，可以尊重其群务职责和认可其能力，但不等于机器人主人。'
         '未配置主人或身份未确认时不要猜测，私聊没有群主或群管理员身份。\n'

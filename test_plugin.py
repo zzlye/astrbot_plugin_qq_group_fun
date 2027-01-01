@@ -137,7 +137,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         request = await self.attach(event)
         event.bot.call_action.assert_awaited_once_with(action='get_group_member_info',
             group_id=int(GROUP), user_id=int(MEMBER), no_cache=True)
-        self.assertIn('"当前群身份":"管理员"', request.system_prompt)
+        self.assertIn('"当前发送者群身份":"管理员"', request.system_prompt)
 
     async def test_restore_stripped_wake_name_preserves_subject_and_skips_slash_commands(self):
         """验证被 AstrBot wake_prefix 切掉的句首人名主语能准确还原，同时绝不误改 /命令 或正常正文。"""
@@ -195,7 +195,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             event = make_event(role=None)
             event.bot = SimpleNamespace(call_action=AsyncMock(side_effect=error))
             request = await self.attach(event)
-            self.assertIn('"当前群身份":"未确认"', request.system_prompt)
+            self.assertIn('"当前发送者群身份":"未确认"', request.system_prompt)
 
     async def test_lookup_is_bounded(self):
         event = make_event(role=None)
@@ -206,7 +206,50 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         request = await self.attach(event)
         elapsed = asyncio.get_running_loop().time() - start
         self.assertLess(elapsed, 3)
-        self.assertIn('"当前群身份":"未确认"', request.system_prompt)
+        self.assertIn('"当前发送者群身份":"未确认"', request.system_prompt)
+
+    async def test_bot_own_group_role_tracked_and_updated_on_admin_notice(self):
+        """验证身份区明确区分发言者与机器人本群身份，且收到 group_admin 设/撤管理事件时秒级同步机器人身份。"""
+        bot_qq = '100000009'
+        event = make_event(MEMBER, GROUP, role='member')
+        event.get_self_id = lambda: bot_qq
+        event.bot = SimpleNamespace(
+            call_action=AsyncMock(
+                return_value={'user_id': int(bot_qq), 'group_id': int(GROUP), 'role': 'admin'}
+            )
+        )
+        req1 = await self.attach(event)
+        self.assertIn('"当前发送者群身份":"普通成员"', req1.system_prompt)
+        self.assertIn('"机器人本群身份":"管理员"', req1.system_prompt)
+
+        # 模拟群主实时撤销机器人管理员身份 -> 立刻生效无需等缓存过期
+        unset_ev = SimpleNamespace(
+            message_obj=SimpleNamespace(
+                raw_message={
+                    'post_type': 'notice',
+                    'notice_type': 'group_admin',
+                    'sub_type': 'unset',
+                    'group_id': int(GROUP),
+                    'user_id': int(bot_qq),
+                    'self_id': int(bot_qq),
+                }
+            ),
+            get_platform_name=lambda: 'aiocqhttp',
+            get_group_id=lambda: GROUP,
+            get_self_id=lambda: bot_qq,
+            should_call_llm=lambda _v: None,
+            stop_event=lambda: None,
+        )
+        handled = await self.plugin.group_admin.handle_group_notice_or_request(unset_ev)
+        self.assertTrue(handled)
+        req2 = await self.attach(event)
+        self.assertIn('"机器人本群身份":"普通成员"', req2.system_prompt)
+
+        # 再次设为管理员 -> 秒级切回管理员
+        unset_ev.message_obj.raw_message['sub_type'] = 'set'
+        await self.plugin.group_admin.handle_group_notice_or_request(unset_ev)
+        req3 = await self.attach(event)
+        self.assertIn('"机器人本群身份":"管理员"', req3.system_prompt)
 
     async def test_cancellation_not_swallowed(self):
         event = make_event(role=None)

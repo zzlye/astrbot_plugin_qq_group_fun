@@ -153,7 +153,9 @@ class IdentityTests(unittest.TestCase):
         section = render_identity(identify(make_event(OWNER), OWNER), OWNER)
         facts = json.loads(section.splitlines()[4])
         self.assertTrue(facts['当前发送者是主人'])
-        self.assertEqual(facts['当前群身份'], '普通成员')
+        self.assertEqual(facts['当前发送者群身份'], '普通成员')
+        self.assertEqual(facts['机器人本群身份'], '未确认')
+        self.assertIn('切勿把发言者是普通成员误说成', section)
         self.assertIn('不授予任何服务器', section)
         self.assertIn('沿用原有人设和语气', section)
 
