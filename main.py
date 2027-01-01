@@ -1149,11 +1149,11 @@ class QQGroupFunPlugin(Star):
         target_name: str = "",
         group_id: str = "",
     ) -> str | None:
-        """禁言或解除禁言 QQ 群成员（强制身份核验：群内限主人/群主/管理，私聊远程限固定主人；支持免 @ 按昵称找人与指定群名/群号）。
+        """禁言或解除禁言 QQ 群成员（强制身份核验：禁言他人与解禁限主人/群主/管理，私聊远程限固定主人；若开启自愿禁言，普通成员主动求禁言自己本人可传 target_qq='self' 由你按气氛决定是否满足）。
 
         Args:
-            target_qq(string): 目标成员的 QQ 号，或直接填对方群昵称/群名片；若当前消息有 @ 或引用也可留空自动提取。
-            duration_seconds(int): 禁言时长（秒），0 表示解除禁言，-1 表示使用默认时长；例如 60=1分钟、600=10分钟、3600=1小时。
+            target_qq(string): 目标成员的 QQ 号或群昵称/群名片；普通群友主动求禁言自己本人（如“把我禁言一分钟”“敢不敢禁言我”）时传 “self”；若当前消息有 @ 或引用也可留空自动提取。
+            duration_seconds(int): 禁言时长（秒），0 表示解除禁言（仅管理员可用），-1 表示使用默认时长；例如 60=1分钟、600=10分钟、3600=1小时。
             target_name(string): 可选；目标成员的群昵称或群名片（可根据聊天上下文理解后填入，无需用户必须 @）。
             group_id(string): 可选；固定主人在私聊远程操作时填入目标 QQ 群号或群名关键词（如“技术群”“游戏群”），群聊内留空即可。
         """
@@ -2027,6 +2027,14 @@ class QQGroupFunPlugin(Star):
         if admin_available and any(request.func_tool.get_tool(name) for name in ADMIN_TOOLS):
             admin_marker = "_qqfun_group_admin_hint_added"
             if not getattr(request, admin_marker, False):
+                self_ban_note = ""
+                if self.config.get("self_ban_enabled", True):
+                    self_max = _bounded_int(self.config.get("self_ban_max_minutes", 10), 1, 60, 10)
+                    self_ban_note = (
+                        f"特别允许普通群友「自愿禁言自己」：当普通成员主动求禁言或挑衅说“把我禁言一分钟”“敢不敢禁言我”“给我来个自闭套餐”时，"
+                        f"只要你本群是管理员且目标仅限发言者本人，你可以结合当下聊天氛围自主决定是配合满足（调用 ban_qq_member 并传 target_qq='self'，单次上限 {self_max} 分钟）还是俏皮拒绝；"
+                        "但依然严格禁止普通成员禁言任何其他人或要求给自己解禁！"
+                    )
                 request.system_prompt = (request.system_prompt or "") + (
                     "\nQQ 群管理规则：只有当用户明确要求禁言、解禁、开启/解除全员禁言、撤回消息、踢人、修改成员群昵称、发布新群公告或真正 @全体成员 时，才调用对应的"
                     " ban_qq_member / set_qq_group_whole_ban / recall_qq_message / kick_qq_member / set_qq_group_card / send_qq_group_notice / mention_qq_group_all 工具；普通玩笑或吐槽不要随意执行。"
@@ -2035,8 +2043,9 @@ class QQGroupFunPlugin(Star):
                     "不需要用户必须 @ 或引用：你可以直接结合聊天上下文、AstrBot 群聊记录与近期群友参考，"
                     "把识别到的目标 QQ 号或群昵称/群名片填入 target_qq 或 target_name，"
                     "程序会自动核对群成员列表与重名歧义并执行权限与目标保护检查"
-                    "（踢人仅限固定主人；开启/解除全员禁言仅限固定主人或本群群主；禁言/解禁/撤回/改群昵称/发群公告/艾特全体成员仅限主人、群主和管理员；禁止禁言或踢出主人、群主、管理员或自己；撤回机器人自己刚发的消息传 target_qq='bot'）。"
-                    "同一目标的同一操作不要重复调用（如已在同群调用 mention_qq_group_all 则不要再调 send_qq_group_message 传 all），不要在没调用或失败时声称已经执行。"
+                    "（踢人仅限固定主人；开启/解除全员禁言仅限固定主人或本群群主；禁言他人/解禁/撤回/改群昵称/发群公告/艾特全体成员仅限主人、群主和管理员；禁止禁言或踢出主人、群主、管理员或自己；撤回机器人自己刚发的消息传 target_qq='bot'）。"
+                    + self_ban_note
+                    + "同一目标的同一操作不要重复调用（如已在同群调用 mention_qq_group_all 则不要再调 send_qq_group_message 传 all），不要在没调用或失败时声称已经执行。"
                 )
                 setattr(request, admin_marker, True)
         elif self_recall_only and request.func_tool.get_tool(RECALL_TOOL):

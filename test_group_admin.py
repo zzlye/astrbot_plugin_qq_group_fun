@@ -1751,6 +1751,62 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         bot.call_action.assert_any_await(action="delete_msg", message_id=9901)
         await plugin.group_admin.close()
 
+    async def test_regular_member_voluntary_self_ban_cap_and_strict_bounds(self):
+        """验证普通成员自愿禁言自己：允许按上限自禁、超上限自动截断，严禁禁言他人或自行解禁，关闭开关时拦截。"""
+        def fake_action(action, **kw):
+            if action == "get_group_member_info":
+                uid = int(kw["user_id"])
+                return {"user_id": uid, "group_id": int(GROUP), "nickname": f"群友{uid}", "card": "", "role": "member"}
+            if action == "get_group_member_list":
+                return [
+                    {"user_id": int(MEMBER), "nickname": "落雪", "card": "落雪", "role": "member"},
+                    {"user_id": int(TARGET), "nickname": "路人乙", "card": "路人乙", "role": "member"},
+                ]
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin({"self_ban_enabled": True, "self_ban_max_minutes": 10})
+
+        # 1. 普通成员主动求禁言自己 1 分钟 -> 成功执行
+        ev_self = make_group_event([Plain("把我禁言一分钟")], sender=MEMBER, role="member", bot=bot)
+        r_ok = await plugin.ban_qq_member(ev_self, target_qq="self", duration_seconds=60)
+        self.assertEqual(ev_self.get_extra(ADMIN_RESULT_KEY), ("ban", "success"))
+        self.assertIn("自愿禁言申请", r_ok)
+        bot.call_action.assert_any_await(action="set_group_ban", group_id=int(GROUP), user_id=int(MEMBER), duration=60)
+
+        # 2. 普通成员申请自禁 2 小时 -> 自动截断到单次自禁上限 10 分钟 (600s)
+        bot.call_action.reset_mock()
+        ev_cap = make_group_event([Plain("禁言我两小时")], sender=MEMBER, role="member", bot=bot)
+        r_cap = await plugin.ban_qq_member(ev_cap, target_qq=MEMBER, duration_seconds=7200)
+        self.assertEqual(ev_cap.get_extra(ADMIN_RESULT_KEY), ("ban", "success"))
+        self.assertIn("单次自禁上限截断", r_cap)
+        bot.call_action.assert_any_await(action="set_group_ban", group_id=int(GROUP), user_id=int(MEMBER), duration=600)
+
+        # 3. 普通成员试图禁言别人（无论传 QQ、传昵称还是 @ 别人）-> 严格拒绝
+        bot.call_action.reset_mock()
+        ev_other = make_group_event([At(qq=TARGET), Plain(" 把他禁言一分钟")], sender=MEMBER, role="member", bot=bot)
+        await plugin.ban_qq_member(ev_other, target_qq="self", duration_seconds=60)
+        self.assertEqual(ev_other.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
+        ev_other2 = make_group_event([Plain("把路人乙禁言一分钟")], sender=MEMBER, role="member", bot=bot)
+        await plugin.ban_qq_member(ev_other2, target_name="路人乙", duration_seconds=60)
+        self.assertEqual(ev_other2.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
+
+        # 4. 普通成员试图给自己解禁（duration_seconds=0）-> 严格拒绝
+        ev_unban = make_group_event([Plain("给我解禁")], sender=MEMBER, role="member", bot=bot)
+        await plugin.ban_qq_member(ev_unban, target_qq="self", duration_seconds=0)
+        self.assertEqual(ev_unban.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
+        self.assertEqual(
+            [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_ban"], []
+        )
+
+        # 5. 关闭 self_ban_enabled 开关 -> 普通成员自禁同样拦截
+        plugin_off = make_plugin({"self_ban_enabled": False})
+        ev_off = make_group_event([Plain("把我禁言一分钟")], sender=MEMBER, role="member", bot=bot)
+        await plugin_off.ban_qq_member(ev_off, target_qq="self", duration_seconds=60)
+        self.assertEqual(ev_off.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
+        await plugin.group_admin.close()
+        await plugin_off.group_admin.close()
+
 
 if __name__ == "__main__":
     unittest.main()

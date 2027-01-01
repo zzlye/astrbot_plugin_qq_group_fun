@@ -6446,13 +6446,75 @@ class GroupAdminService:
         is_unban = raw_seconds == 0
 
         perm_action = "unban" if is_unban else "ban"
-        if not has_operator_permission(identity, perm_action, allow_private_owner=is_remote):
-            return await self._finish_admin(
-                event, action_key, "permission_denied",
-                "当前发言者不是主人，也不是本群群主或管理员，无权要求禁言或解禁，因此没有执行。",
-                "禁言和解禁得听主人、群主或者管理员的安排哦，普通群友不能操作呢。",
-                identity=identity,
-            )
+        has_admin_perm = has_operator_permission(
+            identity, perm_action, allow_private_owner=is_remote
+        )
+        is_self_ban = False
+        if not has_admin_perm:
+            # 严禁普通成员解禁自己、跨群远程操作或禁言他人；仅当开启自愿禁言开关且明确目标为说话人本人时放行。
+            self_ban_on = bool(self.config.get("self_ban_enabled", True))
+            if not (
+                self_ban_on
+                and not is_remote
+                and not is_unban
+                and identity.verified
+                and identity.scene == "group"
+                and identity.sender_qq
+            ):
+                return await self._finish_admin(
+                    event, action_key, "permission_denied",
+                    "当前发言者不是主人，也不是本群群主或管理员，无权要求禁言或解禁，因此没有执行。",
+                    "禁言和解禁得听主人、群主或者管理员的安排哦，普通群友不能操作呢。",
+                    identity=identity,
+                )
+
+            # 若消息里明确 @ 了除自己以外的其他群友，一律视为试图禁言他人，直接拒绝。
+            mentions, _, _ = extract_explicit_mentions_and_reply(event)
+            other_mentions = {m for m in mentions if m != identity.sender_qq}
+            if other_mentions:
+                return await self._finish_admin(
+                    event, action_key, "permission_denied",
+                    "当前发言者是普通成员，无权要求禁言其他群友（仅可申请禁言自己本人），因此没有执行。",
+                    "普通群友只能申请禁言自己哦，可不能指使我禁言别人呀。",
+                    identity=identity,
+                )
+
+            raw_tqq = str(target_qq or "").strip()
+            raw_tname = str(target_name or "").strip()
+            self_tokens = {"self", "me", "自己", "我", "本人"}
+            parsed_tqq = normalize_qq(raw_tqq) or normalize_qq(raw_tname)
+            if (
+                raw_tqq.lower() in self_tokens
+                or raw_tname.lower() in self_tokens
+                or (parsed_tqq and parsed_tqq == identity.sender_qq)
+                or (not raw_tqq and not raw_tname)
+            ):
+                is_self_ban = True
+            elif parsed_tqq and parsed_tqq != identity.sender_qq:
+                return await self._finish_admin(
+                    event, action_key, "permission_denied",
+                    "当前发言者是普通成员，无权要求禁言其他群友（仅可申请禁言自己本人），因此没有执行。",
+                    "普通群友只能申请禁言自己哦，可不能指使我禁言别人呀。",
+                    identity=identity,
+                )
+            else:
+                # 若模型传入了发言者自己的群昵称/名片，仅当解析结果严格等于发送者本人 QQ 才放行。
+                probe = await self.resolve_target_member(
+                    event,
+                    requested_qq=target_qq,
+                    requested_name=target_name,
+                    strict_fuzzy=False,
+                    group_id_override=gid,
+                )
+                if probe.status == "resolved" and probe.qq == identity.sender_qq:
+                    is_self_ban = True
+                else:
+                    return await self._finish_admin(
+                        event, action_key, "permission_denied",
+                        "当前发言者是普通成员，只能申请禁言自己本人，不能禁言他人，因此没有执行。",
+                        "普通群友只能申请禁言自己哦，可不能指使我禁言别人呀。",
+                        identity=identity,
+                    )
 
         bot = getattr(event, "bot", None)
         if bot is None:
@@ -6463,31 +6525,43 @@ class GroupAdminService:
                 identity=identity,
             )
 
-        resolved = await self.resolve_target_member(
-            event,
-            requested_qq=target_qq,
-            requested_name=target_name,
-            strict_fuzzy=False,
-            group_id_override=gid,
-        )
-        if resolved.status == "ambiguous":
-            cand = "、".join(resolved.candidates)
-            detail = f"（匹配到：{cand}）" if cand else ""
-            return await self._finish_admin(
-                event, action_key, "ambiguous_target",
-                f"群里找到多位名字相近的成员{detail}，为防误伤没有执行；请自然询问对方具体指哪一位，可报全名或 @ 一下。",
-                f"群里有好几位名字相近的群友{detail}，怕认错人，报一下全名或者 @ 一下我再操作吧～",
-                identity=identity,
-            )
-        if resolved.status != "resolved" or not resolved.qq:
-            hint = f"（{resolved.reason}）" if resolved.reason else ""
-            return await self._finish_admin(
-                event, action_key, "invalid_target",
-                f"没有在群里确认到具体要操作哪位成员{hint}，因此没有执行；请自然提醒对方说出完整群昵称、引用消息或 @ 一下。",
-                "没在群里认出要操作哪位呀，说一下完整昵称或者 @ 一下告诉我吧。",
-                identity=identity,
-            )
-        target = resolved.qq
+        if is_self_ban:
+            target = identity.sender_qq
+        else:
+            raw_tqq_adm = str(target_qq or "").strip().lower()
+            raw_tname_adm = str(target_name or "").strip().lower()
+            if (
+                not is_remote
+                and identity.sender_qq
+                and (raw_tqq_adm in {"self", "me", "自己", "我", "本人"} or raw_tname_adm in {"self", "me", "自己", "我", "本人"})
+            ):
+                target = identity.sender_qq
+            else:
+                resolved = await self.resolve_target_member(
+                    event,
+                    requested_qq=target_qq,
+                    requested_name=target_name,
+                    strict_fuzzy=False,
+                    group_id_override=gid,
+                )
+                if resolved.status == "ambiguous":
+                    cand = "、".join(resolved.candidates)
+                    detail = f"（匹配到：{cand}）" if cand else ""
+                    return await self._finish_admin(
+                        event, action_key, "ambiguous_target",
+                        f"群里找到多位名字相近的成员{detail}，为防误伤没有执行；请自然询问对方具体指哪一位，可报全名或 @ 一下。",
+                        f"群里有好几位名字相近的群友{detail}，怕认错人，报一下全名或者 @ 一下我再操作吧～",
+                        identity=identity,
+                    )
+                if resolved.status != "resolved" or not resolved.qq:
+                    hint = f"（{resolved.reason}）" if resolved.reason else ""
+                    return await self._finish_admin(
+                        event, action_key, "invalid_target",
+                        f"没有在群里确认到具体要操作哪位成员{hint}，因此没有执行；请自然提醒对方说出完整群昵称、引用消息或 @ 一下。",
+                        "没在群里认出要操作哪位呀，说一下完整昵称或者 @ 一下告诉我吧。",
+                        identity=identity,
+                    )
+                target = resolved.qq
 
         op_key = (action_key, gid, target)
         guard = check_turn_op_guard(event, op_key)
@@ -6518,8 +6592,23 @@ class GroupAdminService:
                 identity=identity,
             )
 
+        self_ban_capped = False
         if is_unban:
             seconds = 0
+        elif is_self_ban:
+            max_minutes = bounded_int(self.config.get("ban_max_minutes", 1440), 1, 43200, 1440)
+            self_max_minutes = min(
+                max_minutes,
+                bounded_int(self.config.get("self_ban_max_minutes", 10), 1, 60, 10),
+            )
+            self_max_seconds = self_max_minutes * 60
+            # 自愿禁言未指定时长时默认 1 分钟，显式指定超出自禁上限时自动截断。
+            if raw_seconds < 0:
+                seconds = min(60, self_max_seconds)
+            else:
+                if raw_seconds > self_max_seconds:
+                    self_ban_capped = True
+                seconds = bounded_int(raw_seconds, 10, self_max_seconds, min(60, self_max_seconds))
         else:
             max_minutes = bounded_int(self.config.get("ban_max_minutes", 1440), 1, 43200, 1440)
             default_minutes = bounded_int(self.config.get("ban_default_minutes", 10), 1, max_minutes, 10)
@@ -6540,7 +6629,7 @@ class GroupAdminService:
             )
             logger.info(
                 "[Q群趣味插件] 已执行%s：group=%s target=%s duration=%ss operator=%s",
-                "解禁" if is_unban else "禁言",
+                "普通成员自愿禁言" if is_self_ban else ("解禁" if is_unban else "禁言"),
                 gid,
                 target,
                 seconds,
@@ -6567,6 +6656,14 @@ class GroupAdminService:
                 identity=identity,
             )
         dur_text = format_duration_cn(seconds)
+        if is_self_ban:
+            cap_note = "（已按单次自禁上限截断）" if self_ban_capped else ""
+            return await self._finish_admin(
+                event, action_key, "success",
+                f"已满足群友 {target_name}（QQ {target}）的自愿禁言申请，将其本人禁言 {dur_text}{cap_note}。",
+                f"行吧，满足你的愿望，送你 {dur_text} 安静一下～",
+                identity=identity,
+            )
         return await self._finish_admin(
             event, action_key, "success",
             f"已成功{where}将群友 {target_name}（QQ {target}）禁言 {dur_text}。",
