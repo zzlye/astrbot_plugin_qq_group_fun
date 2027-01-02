@@ -1572,6 +1572,10 @@ class QQGroupFunPlugin(Star):
                 "QQ 刚才没确认点赞结果，先不重复提交啦，以主页实际显示为准哦。",
             )
 
+        if current_gid:
+            self._get_group_admin().record_favor_usage(
+                current_gid, sender, "点赞", is_owner=identity.is_owner
+            )
         if target == sender:
             return _record(
                 "success",
@@ -2199,6 +2203,14 @@ class QQGroupFunPlugin(Star):
         if gid and isinstance(res_text, str) and any(
             ok_key in res_text for ok_key in ("已通过 QQ 语音发送", "已自动改为发送", "已发送真实 MP3")
         ):
+            owner_qq_m = normalize_qq(self.config.get("owner_qq", ""))
+            sender_qq_m = normalize_qq(event.get_sender_id()) if hasattr(event, "get_sender_id") else ""
+            self._get_group_admin().record_favor_usage(
+                gid,
+                sender_qq_m,
+                "点歌",
+                is_owner=bool(owner_qq_m and sender_qq_m == owner_qq_m),
+            )
             await self._get_group_admin().record_bot_group_activity(
                 group_id=gid,
                 text=f"[点歌发送了《{str(song_name or '').strip()[:40]}》]",
@@ -3104,7 +3116,7 @@ class QQGroupFunPlugin(Star):
                     extra_parts.append(npart)
                     request._qqfun_owner_notices_part = npart
 
-        # 若开启了“自主已读不回”或“自主拒绝普通群友请求”，注入精简静态身份联动边界规则（更有活人感，且与身份识别、点歌/点赞/戳一戳/禁言全面联动）。
+        # 若开启了“自主已读不回”或“自主拒绝/提条件活人感”，注入精简静态身份联动边界规则，并按近15分钟使唤频次注入轻量动态状态。
         if is_qq and gid and (
             self.config.get("silent_ignore_enabled", False)
             or self.config.get("autonomous_refusal_enabled", False)
@@ -3113,14 +3125,17 @@ class QQGroupFunPlugin(Star):
             if not getattr(request, agency_marker, False):
                 agency_lines = [
                     "务必先看系统身份块里的真实身份再决定态度（功能与身份严格联动）："
-                    "对「固定主人」永远温柔偏袒、认真配合，绝不无故拒绝、绝不冷落、绝不禁言；"
-                    "对「本群群主/管理员」保持礼貌与分寸，合理请求尽量配合、严禁禁言；"
+                    "对「固定主人」永远温柔偏袒、认真配合，绝不刁难拒绝、绝不冷落、绝不禁言（顶多轻笑着撒个娇，事情当轮立刻办好）；"
+                    "对「本群群主/管理员」保持礼貌分寸且严禁禁言，但若对方短时间内连环点歌/使唤你干活，同样可以俏皮打趣、提个轻松小条件再帮忙，不必像无感情的点歌机；"
                 ]
                 if self.config.get("autonomous_refusal_enabled", False):
                     agency_lines.append(
-                        "对「普通群友」，你是有独立情绪、主见和耐心的群友，不是有求必应的客服或工具人；"
-                        "遇到重复点歌刷屏、连环使唤（放歌/点赞/戳人/道歉/查东西）、阴阳怪气或你当下懒得配合的请求，"
-                        "完全可以按当前人设和心情干脆自然地拒绝，不必每次都乖乖调用工具满足。"
+                        "你是有独立情绪、脾气、小心思和耐心的活人群友，绝不是有求必应的免费工具人或点歌台！"
+                        "面对非固定主人（普通群友及连环使唤的群主/管理员）要求点歌、点赞、戳人、查头像或帮忙做事时，不要每次都机械地二话不说立刻调工具，请按当前人设和心情灵活切换四种活人反应："
+                        "①心情好或对方客气有趣时爽快帮忙；"
+                        "②对方口气像使唤工具人、或近期已经干了好几次活时，先摆点小架子或提一个轻松无伤大雅的条件（例如让对方先夸你一句、换个好听的称呼、解释一下为什么想听这首/想干这件事、或者回答你随口问的一个小问题），这一轮先不调工具，等对方下一轮真的照做哄你开心了再顺势兑现帮忙；"
+                        "③刚被连续使唤太频繁、重复刷屏或实在懒得动时，干脆闹小脾气拒绝；"
+                        "④普通群友死缠烂打嘴臭惹烦时才可动用情绪短时禁言（仅限普通群友）。"
                     )
                 if self.config.get("silent_ignore_enabled", False):
                     agency_lines.append(
@@ -3128,9 +3143,31 @@ class QQGroupFunPlugin(Star):
                         "在最终回复中仅输出 [不回复]（不要附带任何其他文字），程序会自动静默跳过发送（绝不对主人/群主/管理员输出 [不回复]）。"
                     )
                 request.system_prompt = (request.system_prompt or "") + (
-                    "\nQQ 群聊身份联动自主边界规则：" + "".join(agency_lines)
+                    "\nQQ 群聊身份联动活人感规则：" + "".join(agency_lines)
                 )
                 setattr(request, agency_marker, True)
+
+            # 对非固定主人动态注入近 15 分钟被使唤频次参考（写入 extra_user_content_parts，不破坏系统提示词缓存）。
+            if refusal_on and not is_owner_verified:
+                extra_parts = getattr(request, "extra_user_content_parts", None)
+                if isinstance(extra_parts, list):
+                    prev_fp = getattr(request, "_qqfun_favor_pressure_part", None)
+                    if prev_fp is not None and prev_fp in extra_parts:
+                        extra_parts.remove(prev_fp)
+                    request._qqfun_favor_pressure_part = None
+                    sender_qq_fp = normalize_qq(event.get_sender_id()) if hasattr(event, "get_sender_id") else ""
+                    fp_role = (
+                        identify(event, owner_qq, recognize_roles=True).group_role
+                        if getattr(event, "message_obj", None) is not None
+                        else ""
+                    )
+                    fp_hint = self._get_group_admin().format_favor_pressure_hint(
+                        gid, sender_qq_fp, sender_role=fp_role
+                    )
+                    if fp_hint:
+                        fp_part = TextPart(text=fp_hint)
+                        extra_parts.append(fp_part)
+                        request._qqfun_favor_pressure_part = fp_part
 
         # 若开启了“自动附带最新 1 条群公告摘要”，按 5 分钟缓存追加到 extra_user_content_parts（不污染系统提示缓存）。
         if notice_read_available and gid and self.config.get("group_notice_auto_inject", False):

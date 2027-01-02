@@ -2305,6 +2305,7 @@ class GroupAdminService:
         self.context = context
         self.config = config
         self._recent_messages: dict[str, deque[RecentGroupMessage]] = {}
+        self._group_favor_events: dict[str, deque[tuple[float, str, str]]] = {}
         self._patrol_counters: dict[str, int] = {}
         self._patrol_locks: dict[str, asyncio.Lock] = {}
         self._patrol_tasks: set[asyncio.Task] = set()
@@ -3264,6 +3265,100 @@ class GroupAdminService:
         except Exception as error:
             logger.debug("[Q群趣味插件] 读取待注入群聊上下文失败：%s", type(error).__name__)
             return []
+
+    def record_favor_usage(
+        self,
+        group_id: str,
+        sender_qq: str,
+        action_label: str,
+        *,
+        is_owner: bool = False,
+    ) -> None:
+        """记录近 15 分钟内非固定主人在本群使唤机器人干活的频次（如点歌/点赞/戳人/查头像），供活人感提条件/耍脾气感知使用。"""
+        if is_owner:
+            return
+        gid = normalize_qq(group_id)
+        uid = normalize_qq(sender_qq)
+        label = str(action_label or "").strip()[:16]
+        if not gid or not uid or not label:
+            return
+        store = getattr(self, "_group_favor_events", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._group_favor_events = store
+        if len(store) > 512 and gid not in store:
+            store.clear()
+        q = store.get(gid)
+        if q is None:
+            q = deque(maxlen=50)
+            store[gid] = q
+        now = time.monotonic()
+        cutoff = now - 900.0
+        while q and q[0][0] < cutoff:
+            q.popleft()
+        q.append((now, uid, label))
+
+    def format_favor_pressure_hint(
+        self,
+        group_id: str,
+        sender_qq: str,
+        *,
+        sender_role: str = "",
+        window_seconds: float = 900.0,
+    ) -> str:
+        """生成轻量活人状态参考（仅在非固定主人近期已有使唤记录时输出，零污染系统提示词缓存）。"""
+        gid = normalize_qq(group_id)
+        uid = normalize_qq(sender_qq)
+        if not gid or not uid:
+            return ""
+        store = getattr(self, "_group_favor_events", None)
+        if not isinstance(store, dict):
+            return ""
+        q = store.get(gid)
+        if not q:
+            return ""
+        now = time.monotonic()
+        cutoff = now - max(60.0, float(window_seconds))
+        while q and q[0][0] < cutoff:
+            q.popleft()
+        if not q:
+            return ""
+
+        total_counts: dict[str, int] = {}
+        sender_counts: dict[str, int] = {}
+        for _, u, lbl in q:
+            total_counts[lbl] = total_counts.get(lbl, 0) + 1
+            if u == uid:
+                sender_counts[lbl] = sender_counts.get(lbl, 0) + 1
+        total_n = sum(total_counts.values())
+        sender_n = sum(sender_counts.values())
+        if sender_n == 0 and total_n < 2:
+            return ""
+
+        def _fmt(counts: dict[str, int]) -> str:
+            return "、".join(f"{k}×{v}" for k, v in counts.items())
+
+        role_desc = (
+            "本群群主"
+            if sender_role == "owner"
+            else ("本群管理员" if sender_role == "admin" else "普通群友")
+        )
+        if sender_n >= 2 or total_n >= 3:
+            sender_part = (
+                f"，其中当前发言者（{role_desc}）占 {sender_n} 次（{_fmt(sender_counts)}）"
+                if sender_n > 0
+                else f"（当前发言者为{role_desc}）"
+            )
+            return (
+                f"[活人感状态参考：近15分钟本群非主人已使唤你干活 {total_n} 次（{_fmt(total_counts)}）{sender_part}。"
+                "你不是免费点歌机或有求必应的工具人：如果对方现在又直接发号施令让你干活（点歌/点赞/戳人等），"
+                "这一轮不必立刻调用工具，可以按当前人设显露小脾气、先提一个有趣的小条件（例如让对方先夸你一句、换个好听的称呼、说说为啥想听/想干嘛、或回答你随口问的一个小问题）再决定下一轮帮不帮，也可以嫌累先婉拒歇会；"
+                "注意：如果对方刚刚已经老实满足了你上一轮提出的条件，请顺势兑现承诺帮他办好！]"
+            )
+        return (
+            f"[活人感状态参考：近15分钟本群非主人已使唤你干活 {total_n} 次（{_fmt(total_counts)}），当前发言者为{role_desc}。"
+            "若对方口气像使唤工具人，你可以看心情爽快帮忙，也可以先逗逗对方、提个小条件哄你开心后再帮。]"
+        )
 
     def get_last_bot_message_ts(self, group_id: str) -> float:
         """返回本群最近一次机器人回复或互动的单调时间戳，用于区分尚未回应的新消息与已聊过的旧消息。"""
@@ -5181,6 +5276,8 @@ class GroupAdminService:
 
         try:
             await _send_group_poke(bot, gid, target)
+            if not is_remote:
+                self.record_favor_usage(gid, identity.sender_qq, "戳人", is_owner=identity.is_owner)
             logger.info(
                 "[Q群趣味插件] 已主动戳一戳：group=%s target=%s operator=%s",
                 gid,
@@ -7325,6 +7422,8 @@ class GroupAdminService:
         if bool(use_as_draw_reference):
             ref_attached = _attach_avatar_for_draw_reference(event, chosen_url)
 
+        if current_gid:
+            self.record_favor_usage(current_gid, identity.sender_qq, "查头像", is_owner=identity.is_owner)
         logger.info(
             "[Q群趣味插件] 已获取 QQ 头像：group=%s target=%s send_to_chat=%s draw_ref=%s bytes=%s",
             gid or "private",
@@ -7724,9 +7823,10 @@ class GroupAdminService:
         dur_text = format_duration_cn(seconds)
         if is_mood_ban:
             cap_note = "（已按情绪禁言单次上限截断）" if self_ban_capped else ""
+            silent_tail = "，或直接输出 [不回复] 保持高冷" if self.config.get("silent_ignore_enabled", False) else ""
             return await self._finish_admin(
                 event, action_key, "success",
-                f"已自主将当前烦人的普通群友 {target_name}（QQ {target}）短时禁言 {dur_text}{cap_note}；你可以按当前人设淡定留一句收尾，或直接输出 [不回复] 保持高冷。",
+                f"已自主将当前烦人的普通群友 {target_name}（QQ {target}）短时禁言 {dur_text}{cap_note}；你可以按当前人设淡定留一句收尾{silent_tail}。",
                 f"先安静 {dur_text} 冷静一下吧～",
                 identity=identity,
                 target_gid=gid,

@@ -1891,12 +1891,41 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         )
         await plugin.prepare_fun_tools(ev_prompt, req)
         self.assertIn("与身份联动的情绪自主短时禁言", req.system_prompt)
-        self.assertIn("不是有求必应的客服或工具人", req.system_prompt)
+        self.assertIn("绝不是有求必应的免费工具人或点歌台", req.system_prompt)
+        self.assertIn("提一个轻松无伤大雅的条件", req.system_prompt)
         self.assertIn("仅输出 [不回复]", req.system_prompt)
         self.assertIn("对「固定主人」永远温柔偏袒", req.system_prompt)
-        self.assertIn("对「本群群主/管理员」保持礼貌与分寸", req.system_prompt)
+        self.assertIn("对「本群群主/管理员」保持礼貌分寸", req.system_prompt)
         self.assertIn("重复点同一首歌刷屏", req.system_prompt)
         self.assertIn("反复要赞", req.system_prompt)
+
+        # 6. 验证使唤频次感知：非主人（含连环点歌的群主/普通群友）15分钟内连续使唤后注入动态压迫提示；固定主人绝不计入也不注入
+        plugin.group_admin.record_favor_usage(GROUP, MEMBER, "点歌", is_owner=False)
+        plugin.group_admin.record_favor_usage(GROUP, MEMBER, "点歌", is_owner=False)
+        plugin.group_admin.record_favor_usage(GROUP, OWNER, "点歌", is_owner=True)
+        req_busy = SimpleNamespace(
+            prompt="再来一首晴天",
+            system_prompt="人设",
+            func_tool=ToolSet(tools=[FunctionTool(name=MUSIC_PLAY_TOOL, description="music", parameters={})]),
+            extra_user_content_parts=[],
+            image_urls=[],
+        )
+        await plugin.prepare_fun_tools(ev_prompt, req_busy)
+        extra_joined = "\n".join(getattr(p, "text", "") for p in req_busy.extra_user_content_parts)
+        self.assertIn("活人感状态参考", extra_joined)
+        self.assertIn("点歌×2", extra_joined)
+        self.assertIn("提一个有趣的小条件", extra_joined)
+
+        req_owner_busy = SimpleNamespace(
+            prompt="放首晴天",
+            system_prompt="人设",
+            func_tool=ToolSet(tools=[FunctionTool(name=MUSIC_PLAY_TOOL, description="music", parameters={})]),
+            extra_user_content_parts=[],
+            image_urls=[],
+        )
+        await plugin.prepare_fun_tools(ev_owner, req_owner_busy)
+        owner_extra_joined = "\n".join(getattr(p, "text", "") for p in req_owner_busy.extra_user_content_parts)
+        self.assertNotIn("活人感状态参考", owner_extra_joined)
 
         ExplicitLikeTrigger.config = dict(plugin.config)
         try:
