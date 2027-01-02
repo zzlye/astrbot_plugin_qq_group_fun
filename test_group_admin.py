@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from astrbot.api.message_components import At, Image, Plain, Reply
+from astrbot.api.message_components import At, Face, Image, Plain, Reply
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.provider.register import llm_tools
 
@@ -365,7 +365,7 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         xm2 = "100000052"
         members = [
             {"user_id": int(TARGET), "nickname": "路人甲", "card": "测试-小广告", "role": "member"},
-            {"user_id": int(silent_qq), "nickname": "沉默群友六花", "card": "", "role": "member"},
+            {"user_id": int(silent_qq), "nickname": "沉默群友小花", "card": "", "role": "member"},
             {"user_id": int(xm1), "nickname": "小明一号", "card": "", "role": "member"},
             {"user_id": int(xm2), "nickname": "小明二号", "card": "", "role": "member"},
         ]
@@ -426,8 +426,8 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         )
 
         # 2. 群管不 @ 禁言/解禁沉默群友（自动查群成员列表唯一子串命中）
-        ev_unban_silent = make_group_event([Plain("给六花解禁")], sender=ADMIN, role="admin", bot=bot)
-        await plugin.ban_qq_member(ev_unban_silent, target_qq="六花", duration_seconds=0)
+        ev_unban_silent = make_group_event([Plain("给小花解禁")], sender=ADMIN, role="admin", bot=bot)
+        await plugin.ban_qq_member(ev_unban_silent, target_qq="小花", duration_seconds=0)
         self.assertEqual(ev_unban_silent.get_extra(ADMIN_RESULT_KEY), ("ban", "success"))
         bot.call_action.assert_any_await(
             action="set_group_ban", group_id=int(GROUP), user_id=int(silent_qq), duration=0
@@ -452,12 +452,12 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         bot.call_action.assert_any_await(action="delete_msg", message_id=9501)
 
         # 5. 踢人高危严格策略：沉默成员模糊子串不允许乱踢；精确全名或活跃发言者唯一命中才允许
-        ev_kick_fuzzy_silent = make_group_event([Plain("把六花踢了")], sender=OWNER, role="member", bot=bot)
-        await plugin.kick_qq_member(ev_kick_fuzzy_silent, target_name="六花")
+        ev_kick_fuzzy_silent = make_group_event([Plain("把小花踢了")], sender=OWNER, role="member", bot=bot)
+        await plugin.kick_qq_member(ev_kick_fuzzy_silent, target_name="小花")
         self.assertEqual(ev_kick_fuzzy_silent.get_extra(ADMIN_RESULT_KEY), ("kick", "invalid_target"))
 
-        ev_kick_exact_silent = make_group_event([Plain("把沉默群友六花踢了")], sender=OWNER, role="member", bot=bot)
-        await plugin.kick_qq_member(ev_kick_exact_silent, target_name="沉默群友六花")
+        ev_kick_exact_silent = make_group_event([Plain("把沉默群友小花踢了")], sender=OWNER, role="member", bot=bot)
+        await plugin.kick_qq_member(ev_kick_exact_silent, target_name="沉默群友小花")
         self.assertEqual(ev_kick_exact_silent.get_extra(ADMIN_RESULT_KEY), ("kick", "success"))
         bot.call_action.assert_any_await(
             action="set_group_kick",
@@ -536,7 +536,7 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
     async def test_query_member_tool_zero_llm_search_and_owner_leave_tracking(self):
         members = [
             {"user_id": int(ADMIN), "nickname": "测试管理", "card": "群管理A", "role": "admin"},
-            {"user_id": int(MEMBER), "nickname": "六花花～", "card": "", "role": "member"},
+            {"user_id": int(MEMBER), "nickname": "小花花～", "card": "", "role": "member"},
         ]
         bot = SimpleNamespace(
             call_action=AsyncMock(
@@ -569,8 +569,8 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         q_ev.send.assert_not_awaited()
 
         # 按昵称找在群成员并看到群身份
-        name_res = await plugin.query_qq_member(q_ev, query="六花花")
-        self.assertIn("六花花～", name_res)
+        name_res = await plugin.query_qq_member(q_ev, query="小花花")
+        self.assertIn("小花花～", name_res)
         self.assertIn("普通成员", name_res)
 
         # 按身份找群管理员
@@ -594,7 +594,7 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         members = [
             {"user_id": int(OWNER), "nickname": "主人", "card": "主人", "role": "owner"},
             {"user_id": int(ADMIN), "nickname": "测试管理", "card": "管理A", "role": "admin"},
-            {"user_id": int(TARGET), "nickname": "路人甲", "card": "六花小号", "role": "member"},
+            {"user_id": int(TARGET), "nickname": "路人甲", "card": "小花小号", "role": "member"},
         ]
 
         def fake_action(action, **kw):
@@ -620,8 +620,8 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         )
 
         # 1. 普通成员无权修改他人群昵称
-        ev_member = make_group_event([Plain("把六花小号群昵称改成测试")], sender=MEMBER, role="member", bot=bot)
-        await plugin.set_qq_group_card(ev_member, target_name="六花小号", card="测试")
+        ev_member = make_group_event([Plain("把小花小号群昵称改成测试")], sender=MEMBER, role="member", bot=bot)
+        await plugin.set_qq_group_card(ev_member, target_name="小花小号", card="测试")
         self.assertEqual(ev_member.get_extra(ADMIN_RESULT_KEY), ("set_card", "permission_denied"))
         self.assertEqual(
             [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "set_group_card"],
@@ -633,17 +633,17 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         await plugin.set_qq_group_card(ev_admin_owner, target_qq=OWNER, card="恶搞")
         self.assertEqual(ev_admin_owner.get_extra(ADMIN_RESULT_KEY), ("set_card", "protected"))
 
-        ev_admin_ok = make_group_event([Plain("把六花小号群昵称改成萌新六花")], sender=ADMIN, role="admin", bot=bot)
-        await plugin.set_qq_group_card(ev_admin_ok, target_name="六花小号", card="萌新六花")
+        ev_admin_ok = make_group_event([Plain("把小花小号群昵称改成萌新小花")], sender=ADMIN, role="admin", bot=bot)
+        await plugin.set_qq_group_card(ev_admin_ok, target_name="小花小号", card="萌新小花")
         self.assertEqual(ev_admin_ok.get_extra(ADMIN_RESULT_KEY), ("set_card", "success"))
         bot.call_action.assert_any_await(
-            action="set_group_card", group_id=int(GROUP), user_id=int(TARGET), card="萌新六花"
+            action="set_group_card", group_id=int(GROUP), user_id=int(TARGET), card="萌新小花"
         )
         # 改名后已更新本地名称缓存
-        self.assertEqual(plugin.group_admin._known_names[TARGET], "萌新六花")
+        self.assertEqual(plugin.group_admin._known_names[TARGET], "萌新小花")
 
         # 3. 固定主人清空群昵称（card=""）恢复默认
-        ev_clear = make_group_event([Plain("清空六花小号群昵称")], sender=OWNER, role="owner", bot=bot)
+        ev_clear = make_group_event([Plain("清空小花小号群昵称")], sender=OWNER, role="owner", bot=bot)
         await plugin.set_qq_group_card(ev_clear, target_qq=TARGET, card="")
         self.assertEqual(ev_clear.get_extra(ADMIN_RESULT_KEY), ("set_card", "success"))
         bot.call_action.assert_any_await(
@@ -682,7 +682,7 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         members = [
             {"user_id": int(OWNER), "nickname": "AAA群主测试", "card": "", "role": "owner"},
             {"user_id": 230000001, "nickname": "AAA拯救世界记得带上我的早班", "card": "", "role": "member"},
-            {"user_id": 230000002, "nickname": "六花花～", "card": "", "role": "member"},
+            {"user_id": 230000002, "nickname": "小花花～", "card": "", "role": "member"},
             {"user_id": 300000001, "nickname": "加vx刷单日赚500", "card": "低价发卡网spam.xyz", "role": "member"},
             {"user_id": 300000002, "nickname": "示例站.com粉丝", "card": "", "role": "member"},
             {"user_id": 300000003, "nickname": "便宜API看我主页点ai", "card": "", "role": "member"},
@@ -708,9 +708,9 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("AAA拯救世界记得带上我的早班", res_aaa)
         self.assertIn("模糊匹配", res_aaa)
 
-        # 错别字「六话花」模糊命中「六花花～」
-        res_typo = await plugin.query_qq_member(q_ev, query="六话花")
-        self.assertIn("六花花～", res_typo)
+        # 错别字「小话花」模糊命中「小花花～」
+        res_typo = await plugin.query_qq_member(q_ev, query="小话花")
+        self.assertIn("小花花～", res_typo)
 
         # 「广告昵称」本地扫描全群：命中 AAA、外部发卡网与自定义触发词点ai，跳过群主及白名单网站粉丝
         res_ad_scan = await plugin.query_qq_member(q_ev, query="广告昵称")
@@ -1806,6 +1806,296 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ev_off.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
         await plugin.group_admin.close()
         await plugin_off.group_admin.close()
+
+    async def test_contextual_poke_continuation_consecutive_pokes_and_three_layer_writeback(self):
+        """复现连续对话后被戳与连续两人戳机器人：验证历史锚定、表情包识图、去模板引导、三层回写与纯表情补充注入。"""
+        import asyncio
+        from collections import defaultdict, deque
+        import json
+        import os
+        import tempfile
+        from PIL import Image as PILImage
+
+        umo = f"default:GroupMessage:{GROUP}"
+        # 构造模拟 AstrBot v4.29.4 的 GroupChatContext（含锁与 1:1 对齐的 _record_ids）。
+        gcc_locks = {}
+        fake_gcc = SimpleNamespace(
+            raw_records=defaultdict(deque),
+            _record_ids=defaultdict(deque),
+            _get_lock=lambda key: gcc_locks.setdefault(key, asyncio.Lock()),
+        )
+
+        # 构造模拟 AstrBot v4.29.4 的 ConversationManager（history 为 JSON 字符串，含系统注入噪声待清洗）。
+        stored_history = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "团子是一个人嘛"},
+                    {"type": "text", "text": "<system_reminder>内部系统提醒</system_reminder>"},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "团子才不是一个人呢，这不一堆人在群里吵着嘛。"}],
+            },
+        ]
+        added_pairs = []
+
+        async def fake_add_pair(cid, user_message, assistant_message):
+            added_pairs.append((cid, user_message, assistant_message))
+            stored_history.append(user_message)
+            stored_history.append(assistant_message)
+
+        fake_conv_mgr = SimpleNamespace(
+            get_curr_conversation_id=AsyncMock(return_value="conv-1001"),
+            get_conversation=AsyncMock(
+                side_effect=lambda u, cid, create_if_not_exists=False: SimpleNamespace(
+                    cid=cid, history=json.dumps(stored_history, ensure_ascii=False)
+                )
+            ),
+            add_message_pair=AsyncMock(side_effect=fake_add_pair),
+        )
+
+        members = [
+            {"user_id": int(MEMBER), "nickname": "小花", "card": "小花", "role": "member"},
+            {"user_id": int(TARGET), "nickname": "小星", "card": "小星", "role": "member"},
+            {"user_id": int(BOT), "nickname": "团子", "card": "团子", "role": "admin"},
+        ]
+
+        async def fake_action(action, **kw):
+            if action == "get_group_member_info":
+                uid = int(kw.get("user_id", 0))
+                for m in members:
+                    if m["user_id"] == uid:
+                        return {**m, "group_id": int(GROUP)}
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        reply_texts = iter([
+            "团子不是嫌你们吵啦，是说大家一起热闹才开心嘛。",
+            "小星也来凑热闹戳团子啦，刚刚还在哄小花呢。",
+        ])
+        reply_provider = SimpleNamespace(
+            text_chat=AsyncMock(
+                side_effect=lambda **kw: SimpleNamespace(completion_text=next(reply_texts))
+            )
+        )
+        ctx = SimpleNamespace(
+            get_using_provider_async=AsyncMock(return_value=reply_provider),
+            persona_mgr=SimpleNamespace(
+                get_default_persona_v3=AsyncMock(return_value={"prompt": "你是团子，平时自称团子。"})
+            ),
+            conversation_manager=fake_conv_mgr,
+            get_config=lambda umo=None: {"provider_ltm_settings": {"group_message_max_cnt": 20}},
+        )
+        plugin = make_plugin(
+            {
+                "bot_aliases": ["团子"],
+                "poke_interaction_enabled": True,
+                "poke_back_probability": 100,
+                "poke_reply_probability": 100,
+                "poke_cooldown_seconds": 15,
+            },
+            context=ctx,
+        )
+        plugin.group_admin.bind_group_chat_context(fake_gcc)
+
+        # 1. 记录团子上一句正常群聊回复（此时 raw_records 模拟已被 on_req_llm 清空）。
+        prev_ev = make_group_event([Plain("团子是一个人嘛")], sender=MEMBER, role="member", msg_id="7001", bot=bot)
+        prev_ev.get_result = lambda: SimpleNamespace(
+            is_llm_result=lambda: True,
+            chain=[Plain("团子才不是一个人呢，这不一堆人在群里吵着嘛。")],
+        )
+        await plugin.record_bot_group_reply(prev_ev)
+
+        # 2. 小花发送“原来吵嘛”+ 委屈动画表情包，验证表情包 summary 被提取且图片被轻量缓存。
+        fd, tmp_png = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            PILImage.new("RGB", (48, 48), (220, 180, 150)).save(tmp_png, format="PNG")
+            img_ev = make_group_event(
+                [Plain("原来吵嘛"), Image.fromFileSystem(tmp_png)],
+                sender=MEMBER,
+                role="member",
+                msg_id="7002",
+                bot=bot,
+                raw_extra={
+                    "sender": {"user_id": int(MEMBER), "role": "member", "nickname": "小花", "card": "小花"},
+                    "message": [
+                        {"type": "text", "data": {"text": "原来吵嘛"}},
+                        {"type": "image", "data": {"summary": "[动画表情]委屈", "sub_type": 1}},
+                    ],
+                },
+            )
+            rec_img = plugin.group_admin.record_group_message(img_ev)
+            self.assertIn("原来吵嘛", rec_img.text)
+            self.assertIn("[动画表情:委屈]", rec_img.text)
+
+            # 3. 小花戳团子 -> 必须带入对话历史 contexts、含团子发言的 recent_context、委屈图与去模板指引，并三层回写。
+            poke1 = make_group_event([], sender=MEMBER, role="member", bot=bot, with_send=True)
+            poke1.message_obj.raw_message = {
+                "post_type": "notice",
+                "notice_type": "notify",
+                "sub_type": "poke",
+                "group_id": int(GROUP),
+                "user_id": int(MEMBER),
+                "target_id": int(BOT),
+                "self_id": int(BOT),
+            }
+            poke1.stop_event = lambda: None
+            await plugin.monitor_group_admin_events(poke1)
+
+            call1_kw = reply_provider.text_chat.await_args_list[0].kwargs
+            self.assertEqual(len(call1_kw["contexts"]), 2)
+            self.assertEqual(call1_kw["contexts"][0]["content"], "团子是一个人嘛")
+            self.assertNotIn("<system_reminder>", call1_kw["contexts"][0]["content"])
+            self.assertIn("团子(你自己): 团子才不是一个人呢", call1_kw["prompt"])
+            self.assertIn("原来吵嘛", call1_kw["prompt"])
+            self.assertNotIn("（无额外文字）", call1_kw["prompt"])
+            self.assertIn("严禁套用“戳我干嘛”", call1_kw["system_prompt"])
+            self.assertTrue(call1_kw.get("image_urls"))
+
+            # 三层回写断言：_recent_messages、GroupChatContext（长度严格 1:1）、ConversationManager。
+            self.assertEqual(len(fake_gcc.raw_records[umo]), len(fake_gcc._record_ids[umo]))
+            self.assertGreaterEqual(len(fake_gcc.raw_records[umo]), 2)
+            self.assertEqual(len(added_pairs), 1)
+            self.assertIn("团子不是嫌你们吵啦", added_pairs[0][2]["content"][0]["text"])
+
+            # 4. 紧接着小星戳团子 -> 上下文已包含小花刚才的戳一戳和团子的回复，彻底消除割裂复读。
+            poke2 = make_group_event([], sender=TARGET, role="member", bot=bot, with_send=True)
+            poke2.message_obj.raw_message = {
+                "post_type": "notice",
+                "notice_type": "notify",
+                "sub_type": "poke",
+                "group_id": int(GROUP),
+                "user_id": int(TARGET),
+                "target_id": int(BOT),
+                "self_id": int(BOT),
+            }
+            poke2.stop_event = lambda: None
+            await plugin.monitor_group_admin_events(poke2)
+
+            call2_kw = reply_provider.text_chat.await_args_list[1].kwargs
+            self.assertIn("小花 戳了戳 团子", call2_kw["prompt"])
+            self.assertIn("团子不是嫌你们吵啦", call2_kw["prompt"])
+            self.assertEqual(len(fake_gcc.raw_records[umo]), len(fake_gcc._record_ids[umo]))
+            self.assertEqual(len(added_pairs), 2)
+
+            # 5. 小星发纯 QQ 表情（核心 GroupChatContext 会丢弃）-> prepare_fun_tools 精简补充至 extra_user_content_parts。
+            face_only_ev = make_group_event([Face(id=271)], sender=TARGET, role="member", msg_id="7005", bot=bot)
+            rec_face = plugin.group_admin.record_group_message(face_only_ev)
+            self.assertTrue(rec_face.invisible_to_core_ctx)
+            self.assertIn("[QQ表情:吃瓜]", rec_face.text)
+
+            next_ev = make_group_event([Plain("你们聊啥呢")], sender=MEMBER, role="member", msg_id="7006", bot=bot)
+            req = SimpleNamespace(
+                prompt="你们聊啥呢",
+                system_prompt="原人设",
+                func_tool=ToolSet(tools=[]),
+                extra_user_content_parts=[],
+            )
+            await plugin.prepare_fun_tools(next_ev, req)
+            self.assertTrue(any("[QQ表情:吃瓜]" in p.text for p in req.extra_user_content_parts))
+        finally:
+            if os.path.exists(tmp_png):
+                os.remove(tmp_png)
+            await plugin.group_admin.close()
+
+    async def test_bypass_writebacks_quote_extraction_ad_patrol_safety_and_degradation(self):
+        """验证引用原文提取、旁路三层回写、广告巡检绝不误审机器人/系统通知，以及外部接口异常安全降级。"""
+        from collections import defaultdict, deque
+
+        umo = f"default:GroupMessage:{GROUP}"
+        fake_gcc = SimpleNamespace(raw_records=defaultdict(deque), _record_ids=defaultdict(deque))
+        conv_pairs = []
+        broken_conv_mgr = SimpleNamespace(
+            get_curr_conversation_id=AsyncMock(side_effect=RuntimeError("db temporary error")),
+            add_message_pair=AsyncMock(side_effect=RuntimeError("db write failed")),
+        )
+        ok_conv_mgr = SimpleNamespace(
+            get_curr_conversation_id=AsyncMock(return_value="conv-2002"),
+            get_conversation=AsyncMock(return_value=SimpleNamespace(cid="conv-2002", history="[]")),
+            add_message_pair=AsyncMock(side_effect=lambda **kw: conv_pairs.append(kw)),
+        )
+
+        bot = SimpleNamespace(
+            call_action=AsyncMock(
+                side_effect=lambda action, **kw: (
+                    [{"group_id": int(GROUP), "group_name": "测试交流群"}]
+                    if action == "get_group_list"
+                    else {"status": "ok", "retcode": 0, "message_id": 88001}
+                )
+            )
+        )
+        ctx = SimpleNamespace(
+            conversation_manager=ok_conv_mgr,
+            get_config=lambda umo=None: {"provider_ltm_settings": {"group_message_max_cnt": 10}},
+            get_provider_by_id=lambda pid: SimpleNamespace(
+                text_chat=AsyncMock(
+                    return_value=SimpleNamespace(completion_text='{"action_needed": false, "targets": []}')
+                )
+            ),
+        )
+        plugin = make_plugin({"bot_aliases": ["团子"], "ad_patrol_enabled": True}, context=ctx)
+        plugin.group_admin.bind_group_chat_context(fake_gcc)
+
+        # 1. 跨群发消息写回三层上下文，且后续引用该消息可自动反查出原发言人与原文。
+        owner_ev = make_group_event([Plain("去测试群发消息")], sender=OWNER, role="owner", bot=bot)
+        res_send = await plugin.send_qq_group_message(owner_ev, group_id=GROUP, message="大家早上好呀")
+        self.assertIn("已成功向 QQ 群", res_send)
+        self.assertEqual(len(fake_gcc.raw_records[umo]), len(fake_gcc._record_ids[umo]))
+        self.assertEqual(len(conv_pairs), 1)
+        self.assertIn("大家早上好呀", conv_pairs[0]["assistant_message"]["content"][0]["text"])
+
+        # 群友引用刚才机器人发的消息（message_id=88001）且附带 @ 和表情。
+        plugin.group_admin._known_names[MEMBER] = "小花"
+        quote_ev = make_group_event(
+            [Reply(id="88001"), At(qq=BOT), Plain(" 早上好"), Face(id=14)],
+            sender=MEMBER,
+            role="member",
+            msg_id="88002",
+            bot=bot,
+        )
+        rec_q = plugin.group_admin.record_group_message(quote_ev)
+        self.assertIn('[引用 团子: "大家早上好呀"]', rec_q.text)
+        self.assertIn("@团子", rec_q.text)
+        self.assertIn("[QQ表情:微笑]", rec_q.text)
+
+        # 2. 退群通知与戳一戳写入时间线，但广告巡检绝不会把机器人消息、通知或戳一戳当作待审候选。
+        leave_ev = make_group_event(
+            [],
+            sender="666666666",
+            post_type="notice",
+            raw_extra={"notice_type": "group_decrease", "sub_type": "leave"},
+            bot=bot,
+        )
+        await plugin.monitor_group_admin_events(leave_ev)
+        plugin.group_admin.record_group_poke_event(
+            GROUP, actor_qq=MEMBER, actor_name="小花", target_qq=BOT, target_name="团子"
+        )
+        # 清空普通人类消息只留机器人/通知/戳一戳，广告巡检应直接跳过零处罚。
+        plugin.group_admin._recent_messages[GROUP] = deque(
+            [m for m in plugin.group_admin._recent_messages[GROUP] if m.is_bot or m.event_kind != "message"],
+            maxlen=80,
+        )
+        patrol_res = await plugin.group_admin.run_ad_patrol(GROUP, umo, bot, urgent=True)
+        self.assertEqual(patrol_res, [])
+
+        # 3. ConversationManager / GroupChatContext 异常时优雅降级不抛异常。
+        plugin.group_admin.context = SimpleNamespace(conversation_manager=broken_conv_mgr)
+        plugin.group_admin.bind_group_chat_context(
+            SimpleNamespace(raw_records=None, _record_ids=None)
+        )
+        rec_deg = await plugin.group_admin.record_bot_group_activity(
+            group_id=GROUP,
+            text="降级测试消息",
+            umo=umo,
+            sync_group_context=True,
+            sync_conversation=True,
+        )
+        self.assertIsNotNone(rec_deg)
+        self.assertIn("降级测试消息", plugin.group_admin.format_recent_messages(GROUP))
+        await plugin.group_admin.close()
 
 
 if __name__ == "__main__":

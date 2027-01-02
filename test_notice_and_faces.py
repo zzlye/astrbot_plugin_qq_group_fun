@@ -284,6 +284,69 @@ class NoticeAndFaceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(sent_msg, list)
         self.assertIn({"type": "face", "data": {"id": 264}}, sent_msg)
 
+    async def test_segmented_reply_prevents_splitting_plain_and_trailing_face(self):
+        """验证开启 segmented_reply 时，[Plain, Face] 会被保护合并发送，不再拆成滞后的孤立表情气泡。"""
+        from astrbot.core.message.message_event_result import MessageEventResult, ResultContentType
+
+        # 1. only_llm_result=True（线上默认配置）：将带表情的结果切为 GENERAL_RESULT 跳过拆发，且不丢失本地回复记录。
+        ctx_only_llm = SimpleNamespace(
+            get_config=lambda umo=None: {
+                "platform_settings": {
+                    "segmented_reply": {"enable": True, "only_llm_result": True, "interval": "1.5,3.5"}
+                }
+            }
+        )
+        plugin = make_plugin({"qq_face_enabled": True, "qq_face_max_per_reply": 2}, context=ctx_only_llm)
+        ev = make_group_event([Plain("原来觉得群里吵吗")], sender=MEMBER, role="member", with_send=True)
+        res = MessageEventResult(chain=[Plain("团子是说大家热闹啦，不是嫌你们吵 [QQ表情:捂脸]")])
+        res.set_result_content_type(ResultContentType.LLM_RESULT)
+        ev.set_result(res)
+
+        await plugin.render_qq_faces_in_result(ev)
+        self.assertEqual(ev.get_result().result_content_type, ResultContentType.GENERAL_RESULT)
+        self.assertTrue(any(isinstance(p, Face) and p.id == 264 for p in ev.get_result().chain))
+        ev.send.assert_not_awaited()
+
+        # 紧接着执行回复记录钩子，仍能识别这是主模型回复并写入本地时间线与热聊状态。
+        await plugin.record_bot_group_reply(ev)
+        timeline = plugin.group_admin.format_recent_messages(GROUP)
+        self.assertIn("团子是说大家热闹啦", timeline)
+        self.assertIn("[QQ表情:捂脸]", timeline)
+        self.assertEqual(plugin.group_admin.get_last_bot_interaction(GROUP)["target_qq"], MEMBER)
+
+        # 2. only_llm_result=False 兜底模式：插件直接一次性合并发送并清空 result，绝不双发。
+        ctx_all_seg = SimpleNamespace(
+            get_config=lambda umo=None: {
+                "platform_settings": {
+                    "segmented_reply": {"enable": True, "only_llm_result": False}
+                }
+            }
+        )
+        plugin2 = make_plugin({"qq_face_enabled": True, "qq_face_max_per_reply": 2}, context=ctx_all_seg)
+        ev2 = make_group_event([Plain("来个表情")], sender=MEMBER, role="member", with_send=True)
+        res2 = MessageEventResult(chain=[Plain("好呀[QQ表情:可爱]")])
+        res2.set_result_content_type(ResultContentType.LLM_RESULT)
+        ev2.set_result(res2)
+
+        await plugin2.render_qq_faces_in_result(ev2)
+        ev2.send.assert_awaited_once()
+        sent_payload = ev2.send.await_args.args[0]
+        self.assertTrue(any(isinstance(p, Plain) and "好呀" in p.text for p in sent_payload.chain))
+        self.assertTrue(any(isinstance(p, Face) and p.id == 21 for p in sent_payload.chain))
+        self.assertIsNone(ev2.get_result())
+        # 二次调用记录钩子不会重复写入。
+        await plugin2.record_bot_group_reply(ev2)
+        bot_entries = [m for m in plugin2.group_admin._recent_messages.get(GROUP, ()) if m.is_bot]
+        self.assertEqual(len(bot_entries), 1)
+
+        # 3. 纯文字无表情回复即使开启 segmented_reply 也不改动其 ResultContentType。
+        ev3 = make_group_event([Plain("纯文字")], sender=MEMBER, role="member")
+        res3 = MessageEventResult(chain=[Plain("普通纯文字回复")])
+        res3.set_result_content_type(ResultContentType.LLM_RESULT)
+        ev3.set_result(res3)
+        await plugin.render_qq_faces_in_result(ev3)
+        self.assertEqual(ev3.get_result().result_content_type, ResultContentType.LLM_RESULT)
+
 
 if __name__ == "__main__":
     unittest.main()

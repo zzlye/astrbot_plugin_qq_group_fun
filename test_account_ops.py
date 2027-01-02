@@ -266,7 +266,7 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
 
         async def fake_action(action, **kw):
             if action == "get_stranger_info":
-                return {"user_id": int(kw["user_id"]), "nickname": "六花测试号"}
+                return {"user_id": int(kw["user_id"]), "nickname": "小花测试号"}
             return {"status": "ok", "retcode": 0}
 
         bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
@@ -291,7 +291,7 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
             {
                 "sub_type": "group",
                 "temp_source": 0,
-                "group_id": 284840486,
+                "group_id": 300000099,
                 "sender": {"user_id": int(TARGET), "nickname": "临时会话"},
                 "message": [{"type": "image", "data": {"url": "https://example.com/temp_img.gif?a=1&amp;b=2"}}],
             }
@@ -315,7 +315,7 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(sent_msg, list)
         # 严格只有 1 段文字 + 1 张原样 GIF 动图（绝不重复发 2 张，也不压扁成静态图）
         self.assertEqual(len(sent_msg), 2)
-        self.assertIn("[临时会话]六花测试号", sent_msg[0]["data"]["text"])
+        self.assertIn("[临时会话]小花测试号", sent_msg[0]["data"]["text"])
         self.assertIn("[图片]", sent_msg[0]["data"]["text"])
         self.assertEqual(sent_msg[1], {"type": "image", "data": {"file": expected_gif_b64}})
 
@@ -326,7 +326,7 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
             {
                 "sub_type": "group",
                 "temp_source": 0,
-                "group_id": 284840486,
+                "group_id": 300000099,
                 "sender": {"user_id": int(TARGET), "nickname": "临时会话"},
                 "message": [{"type": "text", "data": {"text": "这ai也魔了嘛"}}],
             }
@@ -334,7 +334,7 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
         await plugin.gate_private_chat(ev_temp_txt)
         fwd_txt = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
         self.assertEqual(len(fwd_txt), 1)
-        self.assertIn("[临时会话]六花测试号", fwd_txt[0].kwargs["message"])
+        self.assertIn("[临时会话]小花测试号", fwd_txt[0].kwargs["message"])
         self.assertIn("这ai也魔了嘛", fwd_txt[0].kwargs["message"])
 
         # 主人查看私聊记录（历史接口为空时回退内存缓存并直接附带刚才转存的 base64 图片画面）
@@ -356,7 +356,7 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
                 if action == "get_group_list":
                     return [{"group_id": 300000088, "group_name": "游戏群", "member_count": 20}]
                 if action == "get_stranger_info":
-                    return {"user_id": int(kw["user_id"]), "nickname": "六花测试"}
+                    return {"user_id": int(kw["user_id"]), "nickname": "小花测试"}
                 if action == "send_private_msg":
                     return {"status": "ok", "retcode": 0, "data": {"message_id": 50001}}
                 return {"status": "ok", "retcode": 0}
@@ -390,7 +390,7 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
                     "message_id": 60001,
                     "sub_type": "group",
                     "temp_source": 0,
-                    "group_id": 284840486,
+                    "group_id": 300000099,
                     "sender": {"user_id": int(TARGET), "nickname": "临时会话"},
                     "message": [{"type": "image", "data": {"url": "https://example.com/q.jpg"}}],
                 }
@@ -409,7 +409,7 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
                     "message_id": 60002,
                     "sub_type": "group",
                     "temp_source": 0,
-                    "group_id": 284840486,
+                    "group_id": 300000099,
                     "sender": {"user_id": int(TARGET), "nickname": "临时会话"},
                     "message": [{"type": "text", "data": {"text": "这ai也魔了嘛"}}],
                 }
@@ -660,7 +660,7 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
             {"group_id": int(recall_group), "group_name": "游戏同好交流群", "member_count": 50},
         ]
         friends = [
-            {"user_id": int(TARGET), "nickname": "六花测试", "remark": "六花花"},
+            {"user_id": int(TARGET), "nickname": "小花测试", "remark": "小花花"},
         ]
 
         async def fake_action(action, **kw):
@@ -670,12 +670,12 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
                 return friends
             if action == "get_group_member_list":
                 if int(kw.get("group_id", 0)) == int(recall_group):
-                    return [{"user_id": int(TARGET), "nickname": "六花测试", "card": "六花花", "role": "member"}]
+                    return [{"user_id": int(TARGET), "nickname": "小花测试", "card": "小花花", "role": "member"}]
                 return [{"user_id": int(OWNER), "nickname": "主人", "card": "主人", "role": "member"}]
             if action == "_get_group_notice":
                 return [{"notice_id": "n1", "sender_id": int(OWNER), "publish_time": 1700000000, "message": {"text": "游戏群今晚开黑"}}]
             if action == "get_stranger_info":
-                return {"user_id": int(kw["user_id"]), "nickname": "六花测试", "sex": "female", "qqLevel": 40}
+                return {"user_id": int(kw["user_id"]), "nickname": "小花测试", "sex": "female", "qqLevel": 40}
             if action == "send_qzone_msg":
                 return {"tid": "grp_qz_tid_999"}
             return {"status": "ok", "retcode": 0}
@@ -700,7 +700,7 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
                     "ts": 1700000100.0,
                     "time_str": "20:10:00",
                     "sender_qq": TARGET,
-                    "sender_name": "六花花",
+                    "sender_name": "小花花",
                     "direction": "in",
                     "text": "私聊里撤回的一句话",
                     "has_image": False,
@@ -775,13 +775,13 @@ class QQAccountOpsTests(unittest.IsolatedAsyncioTestCase):
         )
 
         # 4. 群聊内固定主人跨群查成员、查公告、查私聊撤回、跨群给非本群好友发私信均正常生效
-        res_mem = await plugin.query_qq_member(ev_owner_grp, query="六花花", group_id="游戏群")
+        res_mem = await plugin.query_qq_member(ev_owner_grp, query="小花花", group_id="游戏群")
         self.assertIn(TARGET, res_mem)
         res_notice = await plugin.get_qq_group_notice(ev_owner_grp, group_id="游戏群")
         self.assertIn("游戏群今晚开黑", res_notice)
-        res_priv_rc = await plugin.query_qq_recalled_messages(ev_owner_grp, target_name="六花花")
+        res_priv_rc = await plugin.query_qq_recalled_messages(ev_owner_grp, target_name="小花花")
         self.assertIn("私聊里撤回的一句话", res_priv_rc)
-        res_dm = await plugin.send_qq_private_message(ev_owner_grp, target_name="六花花", message="在吗测试一下")
+        res_dm = await plugin.send_qq_private_message(ev_owner_grp, target_name="小花花", message="在吗测试一下")
         self.assertIn("已成功向", res_dm)
         dm_calls = [c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_private_msg"]
         self.assertEqual(len(dm_calls), 1)

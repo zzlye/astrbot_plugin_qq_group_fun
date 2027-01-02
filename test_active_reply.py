@@ -1,10 +1,12 @@
 """验证主动回复抽样、模型判断、自定义称呼唤醒、桥接和异常处理。"""
 
+import sys
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from astrbot.api.message_components import Plain
+from astrbot.api.message_components import Face, Plain, Reply
 
 from .main import (
     JUDGE_DONE_KEY,
@@ -232,6 +234,107 @@ class ActiveReplyTests(unittest.IsolatedAsyncioTestCase):
         plugin._active_reply_bridge()
         self.assertFalse(core_star.group_context_enabled(event))
         self.assertFalse(await group_context.need_active_reply(event))
+
+    async def test_followup_window_reply_to_bot_and_bot_reply_visible_when_raw_records_cleared(self):
+        """验证热聊粘性窗口、引用机器人消息免抽样，以及 raw_records 清空后裁判仍能看到机器人刚说的话。"""
+        plugin, provider = make_plugin(probability=0, aliases=["团子"])
+        plugin.config["active_reply_followup_seconds"] = 90
+        plugin.config["_ad_patrol_offense_storage_path"] = ":memory:"
+        # 模拟 AstrBot 在 on_req_llm 后已将 raw_records 清空。
+        plugin._group_chat_context = SimpleNamespace(raw_records={"qq:group:987654321": []})
+
+        admin = plugin._get_group_admin()
+        admin._known_names["123456789"] = "小花"
+        admin._known_names["222333444"] = "小星"
+
+        # 1. 先记录主模型刚发出的群聊回复（对应对象为小花）。
+        bot_reply_ev = FakeEvent("团子是一个人嘛", wake=True, sender="123456789")
+        bot_reply_ev.get_result = lambda: SimpleNamespace(
+            is_llm_result=lambda: True,
+            chain=[Plain("团子才不是一个人呢，这不一堆人在群里吵着嘛。")],
+        )
+        await plugin.record_bot_group_reply(bot_reply_ev)
+
+        # 2. 小花紧接着不带 @ 追问“原来吵嘛”，即使抽样概率为 0% 也跳过随机丢弃直接进裁判，且裁判看到团子刚说的话。
+        followup_ev = FakeEvent("原来吵嘛", wake=False, sender="123456789")
+        await plugin.judge_active_reply(followup_ev)
+        provider.text_chat.assert_awaited_once()
+        prompt = provider.text_chat.await_args.kwargs["prompt"]
+        self.assertIn("当前发言者：小花", prompt)
+        self.assertIn("热聊延续", prompt)
+        self.assertIn("团子才不是一个人呢，这不一堆人在群里吵着嘛。", prompt)
+        self.assertIn("原来吵嘛", prompt)
+        self.assertTrue(followup_ev.is_at_or_wake_command)
+
+        # 3. 热聊窗口内小花发纯 QQ 表情（无正文）也不被空文本逻辑一刀切丢弃，且回填 message_str 防止主流程静默吞掉。
+        provider.text_chat.reset_mock()
+        face_ev = FakeEvent("", wake=False, sender="123456789")
+        face_ev.get_messages = lambda: [Face(id=106)]
+        await plugin.judge_active_reply(face_ev)
+        provider.text_chat.assert_awaited_once()
+        self.assertIn("[QQ表情:委屈]", provider.text_chat.await_args.kwargs["prompt"])
+        self.assertTrue(face_ev.is_at_or_wake_command)
+        self.assertIn("[QQ表情:委屈]", face_ev.message_str)
+
+        # 4. 无关路人小星发言，抽样概率为 0% 时不会被热聊窗口误触发，绝不滥耗模型。
+        provider.text_chat.reset_mock()
+        bystander_ev = FakeEvent("今晚吃什么", wake=False, sender="222333444")
+        await plugin.judge_active_reply(bystander_ev)
+        provider.text_chat.assert_not_awaited()
+        self.assertFalse(bystander_ev.is_at_or_wake_command)
+
+        # 5. 群友直接引用机器人消息回“对”，同样免抽样进入裁判。
+        provider.text_chat.reset_mock()
+        reply_ev = FakeEvent("对", wake=False, sender="222333444")
+        reply_ev.get_messages = lambda: [
+            Reply(id="9001", sender_id="100000009", sender_nickname="团子", message_str="还在想早上的事吗"),
+            Plain("对"),
+        ]
+        await plugin.judge_active_reply(reply_ev)
+        provider.text_chat.assert_awaited_once()
+        reply_prompt = provider.text_chat.await_args.kwargs["prompt"]
+        self.assertIn("直接引用回复了机器人", reply_prompt)
+        self.assertIn("还在想早上的事吗", reply_prompt)
+
+        # 6. 超出热聊窗口或关闭热聊窗口后，恢复严格走抽样概率。
+        provider.text_chat.reset_mock()
+        admin._last_bot_interaction["987654321"]["ts"] = time.monotonic() - 120.0
+        expired_ev = FakeEvent("原来吵嘛", wake=False, sender="123456789")
+        await plugin.judge_active_reply(expired_ev)
+        provider.text_chat.assert_not_awaited()
+
+    async def test_judge_priority_runs_after_group_context_and_excludes_current_record(self):
+        """验证 judge_active_reply 注册优先级低于内建 group_chat_context(maxsize-2)，且上下文不重复包含当前消息。"""
+        from astrbot.core.star.star_handler import star_handlers_registry
+
+        judge_priorities = [
+            h.extras_configs.get("priority")
+            for h in star_handlers_registry
+            if str(getattr(h, "handler_name", "")).endswith("judge_active_reply")
+            and isinstance(getattr(h, "extras_configs", None), dict)
+        ]
+        monitor_priorities = [
+            h.extras_configs.get("priority")
+            for h in star_handlers_registry
+            if str(getattr(h, "handler_name", "")).endswith("monitor_group_admin_events")
+            and isinstance(getattr(h, "extras_configs", None), dict)
+        ]
+        self.assertTrue(judge_priorities)
+        self.assertTrue(monitor_priorities)
+        self.assertEqual(monitor_priorities[-1], sys.maxsize - 1)
+        self.assertEqual(judge_priorities[-1], sys.maxsize - 3)
+        self.assertLess(judge_priorities[-1], sys.maxsize - 2)
+
+        plugin, _ = make_plugin(probability=100)
+        plugin._group_chat_context = SimpleNamespace(
+            raw_records={"qq:group:987654321": ["[小花/13:01:00]:  上一句", "[小花/13:02:31]:  当前这一句"]},
+            _record_ids={"qq:group:987654321": ["id_prev", "id_curr"]},
+        )
+        ev = FakeEvent("当前这一句", wake=False, sender="123456789")
+        ev.set_extra("_group_context_record_id", "id_curr")
+        ctx_text = plugin._recent_group_context(ev)
+        self.assertIn("上一句", ctx_text)
+        self.assertNotIn("当前这一句", ctx_text)
 
 
 class JudgmentParserTests(unittest.TestCase):

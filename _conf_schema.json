@@ -86,6 +86,12 @@
     "default": 30,
     "hint": "默认 30%；仅影响未 @、未带唤醒词的群消息。0 表示不抽样，100 表示每条都调用判断模型。"
   },
+  "active_reply_followup_seconds": {
+    "description": "热聊粘性免抽样窗口（秒）",
+    "type": "int",
+    "default": 90,
+    "hint": "机器人刚刚在群里回复某位群友或与对方互动后的这段时间内（范围 0 到 300 秒，默认 90 秒；填 0 关闭），对方紧接着追问或引用机器人消息时跳过普通抽样概率，直接交由判断模型决定是否继续接话，避免热聊中途突然掉线。"
+  },
   "active_reply_timeout_seconds": {
     "description": "主动回复判断超时秒数",
     "type": "int",

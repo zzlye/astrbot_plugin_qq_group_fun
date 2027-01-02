@@ -74,8 +74,8 @@ class FunTests(unittest.TestCase):
         # 模型不能把没有“给我/给自己”的第三方请求误判成给发言者点赞。
         self.assertEqual(
             _resolve_like_target(
-                make_event([Plain("给六花花点两个赞")]),
-                [Plain("给六花花点两个赞")],
+                make_event([Plain("给小花花点两个赞")]),
+                [Plain("给小花花点两个赞")],
                 "self",
             ),
             "",
@@ -523,7 +523,7 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_owner_can_like_by_nickname_without_at_and_ambiguous_name_is_rejected(self):
         members = [
-            {"user_id": 234567890, "nickname": "六花花", "card": "可爱六花花"},
+            {"user_id": 234567890, "nickname": "小花花", "card": "可爱小花花"},
             {"user_id": 234567891, "nickname": "小明一号", "card": ""},
             {"user_id": 234567892, "nickname": "小明二号", "card": ""},
         ]
@@ -539,23 +539,23 @@ class LikeToolTests(unittest.IsolatedAsyncioTestCase):
         plugin = self.make_plugin({"like_max_times": 20})
 
         # 主人不 @ 直接说群友昵称，自动查群成员列表唯一命中并点赞
-        owner_ev = make_event([Plain("小助手给六花花点两个赞")], sender=OWNER)
+        owner_ev = make_event([Plain("小助手给小花花点两个赞")], sender=OWNER)
         owner_ev.bot = bot
         res = await plugin.like_qq_homepage(
-            owner_ev, target_qq="六花花", times=2
+            owner_ev, target_qq="小花花", times=2
         )
         self.assertIsInstance(res, str)
         self.assertEqual(owner_ev.get_extra(LIKE_RESULT_KEY), "success")
-        self.assertIn("可爱六花花", res)
+        self.assertIn("可爱小花花", res)
         bot.call_action.assert_any_await(
             action="send_like", user_id=234567890, times=2
         )
 
         # 普通群友即使说出对方昵称，依然被权限拦截，不会点给别人
         bot.call_action.reset_mock()
-        member_ev = make_event([Plain("小助手给六花花点两个赞")], sender="123456789")
+        member_ev = make_event([Plain("小助手给小花花点两个赞")], sender="123456789")
         member_ev.bot = bot
-        await plugin.like_qq_homepage(member_ev, target_name="六花花", times=2)
+        await plugin.like_qq_homepage(member_ev, target_name="小花花", times=2)
         self.assertEqual(member_ev.get_extra(LIKE_RESULT_KEY), "permission_denied")
         send_like_calls = [
             c for c in bot.call_action.await_args_list if c.kwargs.get("action") == "send_like"

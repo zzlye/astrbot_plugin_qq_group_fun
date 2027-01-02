@@ -701,7 +701,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
         groups = [{"group_id": int(gid), "group_name": "游戏同好交流群", "member_count": 30}]
         members = [
             {"user_id": int(OWNER), "nickname": "大主人", "card": "大主人", "role": "owner"},
-            {"user_id": int(TARGET), "nickname": "六花测试", "card": "六花花", "role": "member"},
+            {"user_id": int(TARGET), "nickname": "小花测试", "card": "小花花", "role": "member"},
         ]
 
         async def fake_action(action, **kw):
@@ -710,7 +710,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             if action == "get_group_member_list":
                 return members
             if action == "get_stranger_info":
-                return {"user_id": int(kw.get("user_id", 0)), "nickname": "六花测试"}
+                return {"user_id": int(kw.get("user_id", 0)), "nickname": "小花测试"}
             if action == "get_group_at_all_remain":
                 return {"can_at_all": True, "remain_at_all_count_for_group": 10, "remain_at_all_count_for_uin": 10}
             return {"status": "ok", "retcode": 0, "data": {"message_id": 8888}}
@@ -727,10 +727,10 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-        # 1. 还原截图场景：主人私聊发“小助手把这张图片发给六花在游戏群里，艾特她”+ 原图（raw 与 Image.url 有 &amp; 差异，严格去重只发 1 张高清 PNG）
-        ev_grp_img = make_private_event("小助手把这张图片发给六花在游戏群里，艾特她", sender=OWNER, bot=bot)
+        # 1. 还原截图场景：主人私聊发“小助手把这张图片发给小花在游戏群里，艾特她”+ 原图（raw 与 Image.url 有 &amp; 差异，严格去重只发 1 张高清 PNG）
+        ev_grp_img = make_private_event("小助手把这张图片发给小花在游戏群里，艾特她", sender=OWNER, bot=bot)
         ev_grp_img.message_obj.raw_message["message"] = [
-            {"type": "text", "data": {"text": "小助手把这张图片发给六花在游戏群里，艾特她"}},
+            {"type": "text", "data": {"text": "小助手把这张图片发给小花在游戏群里，艾特她"}},
             {"type": "image", "data": {"url": "https://example.invalid/wall.png?a=1&amp;b=2"}},
         ]
         ev_grp_img.message_obj.message.append(Image(file="wall.png", url="https://example.invalid/wall.png?a=1&b=2"))
@@ -744,7 +744,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
                 ev_grp_img,
                 group_id="游戏群",
                 message="",
-                at_target_name="六花",
+                at_target_name="小花",
                 include_images=True,
             )
         self.assertIn("已成功向 QQ 群", res_g)
@@ -756,7 +756,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
             [{"type": "at", "data": {"qq": TARGET}}, {"type": "image", "data": {"file": expected_png_b64}}],
         )
 
-        # 2. 先单独发图（不叫称呼）-> 下一句“小助手把刚才那张图私信发给六花” -> 自动取 5 分钟内缓存图私信发出！
+        # 2. 先单独发图（不叫称呼）-> 下一句“小助手把刚才那张图私信发给小花” -> 自动取 5 分钟内缓存图私信发出！
         bot.call_action.reset_mock()
         ev_only_img = make_private_event("", sender=OWNER, bot=bot)
         ev_only_img.message_obj.raw_message["message"] = [
@@ -766,7 +766,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
         await plugin.gate_private_chat(ev_only_img)
         self.assertTrue(ev_only_img.is_stopped())  # 未叫称呼保持静默，但图片已被默默缓存
 
-        ev_dm_prev = make_private_event("小助手把刚才那张图私信发给六花", sender=OWNER, bot=bot)
+        ev_dm_prev = make_private_event("小助手把刚才那张图私信发给小花", sender=OWNER, bot=bot)
         await plugin.gate_private_chat(ev_dm_prev)
         with patch.object(
             plugin.group_admin,
@@ -775,7 +775,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
         ):
             res_dm = await plugin.send_qq_private_message(
                 ev_dm_prev,
-                target_name="六花",
+                target_name="小花",
                 group_id="游戏群",
                 message="给你看张图",
                 include_images=True,
