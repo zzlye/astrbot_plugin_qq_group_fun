@@ -3230,29 +3230,113 @@ class GroupAdminService:
             return None
         return getattr(self, "_last_bot_interaction", {}).get(gid)
 
+    async def drain_pending_group_chat_context(self, umo: str) -> list[str]:
+        """当 AstrBot 核心因空 @ 或纯表情消息跳过 group_chat_context 注入时，安全取出并清空待注入的群聊记录。"""
+        gcc = getattr(self, "_group_chat_context", None)
+        target_umo = str(umo or "").strip()
+        if gcc is None or not target_umo:
+            return []
+        raw_records = getattr(gcc, "raw_records", None)
+        if raw_records is None:
+            return []
+
+        def _drain() -> list[str]:
+            rec_queue = raw_records.get(target_umo)
+            if not rec_queue:
+                return []
+            items = [str(x) for x in list(rec_queue) if str(x).strip()]
+            rec_queue.clear()
+            record_ids = getattr(gcc, "_record_ids", None)
+            if record_ids is not None:
+                id_queue = record_ids.get(target_umo)
+                if id_queue is not None:
+                    id_queue.clear()
+            return items
+
+        get_lock = getattr(gcc, "_get_lock", None)
+        try:
+            if callable(get_lock):
+                async with get_lock(target_umo):
+                    return _drain()
+            return _drain()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[Q群趣味插件] 读取待注入群聊上下文失败：%s", type(error).__name__)
+            return []
+
+    def get_last_bot_message_ts(self, group_id: str) -> float:
+        """返回本群最近一次机器人回复或互动的单调时间戳，用于区分尚未回应的新消息与已聊过的旧消息。"""
+        gid = normalize_qq(group_id)
+        if not gid:
+            return 0.0
+        ts = 0.0
+        for item in reversed(self._recent_messages.get(gid, ())):
+            if item.is_bot:
+                ts = max(ts, float(item.timestamp or 0.0))
+                break
+        last_int = getattr(self, "_last_bot_interaction", {}).get(gid)
+        if isinstance(last_int, dict) and last_int.get("ts"):
+            ts = max(ts, float(last_int["ts"]))
+        return ts
+
     def find_latest_sender_message(
         self, group_id: str, sender_qq: str, *, max_age_seconds: float = 60.0
     ) -> RecentGroupMessage | None:
         """查找指定群友在最近若干秒内发出的最新一条群消息（供戳一戳衔接对方刚发的话与情绪）。"""
+        msgs = self.find_recent_sender_messages(
+            group_id, sender_qq, max_age_seconds=max_age_seconds, limit=1
+        )
+        return msgs[-1] if msgs else None
+
+    def find_recent_sender_messages(
+        self,
+        group_id: str,
+        sender_qq: str,
+        *,
+        exclude_msg_id: str = "",
+        max_age_seconds: float = 60.0,
+        limit: int = 3,
+        stop_at_bot_reply: bool = False,
+    ) -> list[RecentGroupMessage]:
+        """按时间从旧到新返回指定群友最近若干秒内发出的文字/图片消息（供空 @ 与连续上下文衔接）。"""
         gid = normalize_qq(group_id)
         uid = normalize_qq(sender_qq)
         if not gid or not uid:
-            return None
+            return []
+        excluded = str(exclude_msg_id or "").strip()
         now_mono = time.monotonic()
+        cutoff_bot_ts = self.get_last_bot_message_ts(gid) if stop_at_bot_reply else 0.0
+        picked: list[RecentGroupMessage] = []
         for item in reversed(self._recent_messages.get(gid, ())):
+            if max_age_seconds > 0 and now_mono - item.timestamp > max_age_seconds:
+                break
+            if stop_at_bot_reply and (item.is_bot or (cutoff_bot_ts > 0 and item.timestamp <= cutoff_bot_ts)):
+                break
             if item.is_bot or item.event_kind != "message":
                 continue
             if item.sender_qq != uid:
                 continue
-            if max_age_seconds > 0 and now_mono - item.timestamp > max_age_seconds:
+            if excluded and item.message_id == excluded:
+                continue
+            clean_txt = str(item.text or "").strip()
+            if not clean_txt or re.fullmatch(r"(?:@\S+\s*)+", clean_txt):
+                continue
+            picked.append(item)
+            if len(picked) >= max(1, int(limit)):
                 break
-            return item
-        return None
+        picked.reverse()
+        return picked
 
     async def get_recent_sender_image_for_context(
-        self, group_id: str, sender_qq: str, *, max_age_seconds: float = 60.0
+        self,
+        group_id: str,
+        sender_qq: str,
+        *,
+        max_age_seconds: float = 60.0,
+        after_ts: float = 0.0,
     ) -> tuple[str, str]:
-        """获取指定群友在最近若干秒内发出的最新图片（优先本地快照/可用 URL）及摘要描述，供戳一戳识图。"""
+        """获取指定群友在最近若干秒内发出的最新图片（优先本地快照/可用 URL）及摘要描述，供戳一戳、空 @ 与紧随文字识图。"""
         gid = normalize_qq(group_id)
         uid = normalize_qq(sender_qq)
         if not gid or not uid:
@@ -3261,6 +3345,8 @@ class GroupAdminService:
         if not cached:
             return "", ""
         ts, img_item, img_summary = cached
+        if after_ts > 0 and ts <= after_ts:
+            return "", ""
         if max_age_seconds > 0 and time.monotonic() - ts > max_age_seconds:
             return "", ""
         resolved = await _resolve_patrol_image_path(img_item)
@@ -3337,11 +3423,14 @@ class GroupAdminService:
                 image_items.append(img_comp)
 
         now_mono = time.monotonic()
-        # 仅在开启群聊戳一戳互动且本群允许时，轻量缓存群友最新 1 张图片引用（60 秒有效、全局硬上限 256 条），供紧随其后的戳一戳看懂对方刚发的表情包或图片。
+        # 轻量缓存群友近 60 秒最新 1 张图片引用（全局硬上限 256 条），供紧随其后的戳一戳、空 @ 叫看图或“看图”追问直接识图。
         if (
             (raw_image_parts or raw_img_urls)
-            and bool(self.config.get("poke_interaction_enabled", True))
-            and fun_group_allowed(gid, self.config)
+            and (
+                bool(self.config.get("poke_interaction_enabled", True))
+                or bool(self.config.get("active_reply_enabled", False))
+                or bool(self.config.get("group_admin_enabled", True))
+            )
         ):
             latest_comp = raw_image_parts[0] if raw_image_parts else None
             latest_url = raw_img_urls[0] if raw_img_urls else ""

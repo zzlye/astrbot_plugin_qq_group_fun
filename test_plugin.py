@@ -44,7 +44,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema['owner_qq']['default'], '')
         self.assertEqual(schema['bot_aliases']['default'], [])
         self.assertTrue(schema['preserve_wake_name_in_prompt']['default'])
-        self.assertEqual(schema['active_reply_followup_seconds']['default'], 90)
+        self.assertEqual(schema['active_reply_followup_seconds']['default'], 45)
         self.assertTrue(schema['private_control_enabled']['default'])
         self.assertTrue(schema['private_owner_only']['default'])
         self.assertTrue(schema['private_require_alias']['default'])

@@ -142,10 +142,12 @@ class ActiveReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event.call_llm)
         self.assertTrue(event.get_extra(JUDGE_REPLY_KEY))
 
-        # 纯空 @ 无文本无媒体时仍不触发空聊天请求。
+        # 纯空 @机器人同样直接放行主流程并登记本群最新唤醒时间戳（由 on_llm_request 自动补全上下文与刚发的图/文字）。
         empty_at = FakeEvent("", wake=True)
         await plugin.judge_active_reply(empty_at)
-        self.assertTrue(empty_at.call_llm)
+        self.assertFalse(empty_at.call_llm)
+        self.assertTrue(empty_at.get_extra(JUDGE_REPLY_KEY))
+        self.assertIn("987654321", plugin._last_group_wake_ts)
 
     async def test_reply_prompt_asks_for_natural_group_chat_not_tool_jargon(self):
         plugin, _ = make_plugin()
@@ -266,8 +268,9 @@ class ActiveReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("原来吵嘛", prompt)
         self.assertTrue(followup_ev.is_at_or_wake_command)
 
-        # 3. 热聊窗口内小花发纯 QQ 表情（无正文）也不被空文本逻辑一刀切丢弃，且回填 message_str 防止主流程静默吞掉。
+        # 3. 热聊窗口内小花稍后发纯 QQ 表情（无正文）也不被空文本逻辑一刀切丢弃，且回填 message_str 防止主流程静默吞掉。
         provider.text_chat.reset_mock()
+        plugin._last_group_wake_ts["987654321"] = (time.monotonic() - 5.0, "123456789")
         face_ev = FakeEvent("", wake=False, sender="123456789")
         face_ev.get_messages = lambda: [Face(id=106)]
         await plugin.judge_active_reply(face_ev)
@@ -275,6 +278,16 @@ class ActiveReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[QQ表情:委屈]", provider.text_chat.await_args.kwargs["prompt"])
         self.assertTrue(face_ev.is_at_or_wake_command)
         self.assertIn("[QQ表情:委屈]", face_ev.message_str)
+
+        # 3.5 热聊窗口内小花未 @ 且未引用机器人随手发纯图片/梗图 -> 不应自动免抽样（防止随手发图刷屏）。
+        from astrbot.api.message_components import Image as _Img
+        provider.text_chat.reset_mock()
+        plugin._last_group_wake_ts["987654321"] = (time.monotonic() - 5.0, "123456789")
+        img_ev = FakeEvent("", wake=False, sender="123456789")
+        img_ev.get_messages = lambda: [_Img(file="https://example.invalid/meme.jpg")]
+        await plugin.judge_active_reply(img_ev)
+        provider.text_chat.assert_not_awaited()
+        self.assertFalse(img_ev.is_at_or_wake_command)
 
         # 4. 无关路人小星发言，抽样概率为 0% 时不会被热聊窗口误触发，绝不滥耗模型。
         provider.text_chat.reset_mock()
@@ -335,6 +348,256 @@ class ActiveReplyTests(unittest.IsolatedAsyncioTestCase):
         ctx_text = plugin._recent_group_context(ev)
         self.assertIn("上一句", ctx_text)
         self.assertNotIn("当前这一句", ctx_text)
+
+    async def test_bare_at_restores_recent_text_and_image_context_and_prevents_double_wake(self):
+        """验证“先发文字/图片 → 紧跟空 @机器人”完整恢复上下文与原图画面，且并发突发不双重回复。"""
+        import asyncio
+        from collections import deque
+        from astrbot.api.message_components import At, Image as _Img
+        from astrbot.core.agent.tool import ToolSet
+
+        plugin, provider = make_plugin(probability=100, aliases=["团子"])
+        plugin.config["active_reply_followup_seconds"] = 45
+        plugin.config["_ad_patrol_offense_storage_path"] = ":memory:"
+        gid = "987654321"
+        umo = f"qq:group:{gid}"
+        raw_q = deque(["[小花/19:35:46]:  在干嘛"])
+        id_q = deque(["rid_1"])
+        gcc = SimpleNamespace(
+            raw_records={umo: raw_q},
+            _record_ids={umo: id_q},
+            _get_lock=lambda _u: asyncio.Lock(),
+        )
+        plugin._group_chat_context = gcc
+        admin = plugin._get_group_admin()
+        admin.bind_group_chat_context(gcc)
+
+        # 1. 小花先发一条文字“在干嘛”并进入本地时间线
+        txt_ev = FakeEvent("在干嘛", wake=False, sender="123456789")
+        txt_ev.message_obj = SimpleNamespace(
+            message_id="m_txt_1",
+            raw_message={
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": int(gid),
+                "user_id": 123456789,
+                "sender": {"user_id": 123456789, "nickname": "小花", "role": "owner"},
+                "message_id": "m_txt_1",
+            },
+        )
+        admin.record_group_message(txt_ev)
+
+        # 2. 小花 1 秒后紧接着发纯空 @机器人（无 _group_context_record_id，模拟 AstrBot 核心跳过）
+        bare_at_ev = FakeEvent("", wake=True, sender="123456789")
+        bare_at_ev.get_messages = lambda: [At(qq="100000009")]
+        bare_at_ev.message_obj = SimpleNamespace(message_id="m_at_2", raw_message={})
+        await plugin.judge_active_reply(bare_at_ev)
+        self.assertTrue(bare_at_ev.get_extra(JUDGE_REPLY_KEY))
+
+        req = SimpleNamespace(
+            prompt="",
+            system_prompt="",
+            func_tool=ToolSet(tools=[]),
+            extra_user_content_parts=[],
+            image_urls=[],
+        )
+        await plugin.prepare_fun_tools(bare_at_ev, req)
+        # 验证已从 raw_records 取出并注入 BEGIN CONTEXT，且 prompt 明确指向“在干嘛”而非空串
+        self.assertEqual(len(raw_q), 0)
+        self.assertEqual(len(id_q), 0)
+        joined_extra = "\n".join(getattr(p, "text", "") for p in req.extra_user_content_parts)
+        self.assertIn("在干嘛", joined_extra)
+        self.assertIn("在干嘛", req.prompt)
+
+        # 3. 验证“发图 → 空 @机器人”也能把 60 秒内最新图片自动附入 request.image_urls
+        admin._recent_group_sender_images[(gid, "123456789")] = (
+            time.monotonic(),
+            "https://example.invalid/chart.jpg",
+            "[图片]",
+        )
+        bare_at_img_ev = FakeEvent("", wake=True, sender="123456789")
+        bare_at_img_ev.get_messages = lambda: [At(qq="100000009")]
+        bare_at_img_ev.message_obj = SimpleNamespace(message_id="m_at_3", raw_message={})
+        req2 = SimpleNamespace(
+            prompt="",
+            system_prompt="",
+            func_tool=ToolSet(tools=[]),
+            extra_user_content_parts=[],
+            image_urls=[],
+        )
+        from unittest.mock import patch
+        with patch(
+            "astrbot_plugin_qq_group_fun.group_admin._resolve_patrol_image_path",
+            new=AsyncMock(return_value="data:image/jpeg;base64,AAAA"),
+        ):
+            await plugin.prepare_fun_tools(bare_at_img_ev, req2)
+        self.assertEqual(req2.image_urls, ["data:image/jpeg;base64,AAAA"])
+
+        # 4. 突发防双回：前一条文字正在等裁判时，同一人紧接着 @机器人 -> 旧裁判即使返回“回复”也必须放弃不双回
+        plugin._last_group_wake_ts.clear()
+        slow_done = asyncio.Event()
+
+        async def _slow_judge(**_kw):
+            await slow_done.wait()
+            return SimpleNamespace(completion_text="回复")
+
+        provider.text_chat = AsyncMock(side_effect=_slow_judge)
+        early_ev = FakeEvent("在干嘛", wake=False, sender="123456789")
+        judge_task = asyncio.create_task(plugin.judge_active_reply(early_ev))
+        await asyncio.sleep(0.02)
+        # 0.02s 后同一人发了 @机器人（direct_wake）
+        later_at_ev = FakeEvent("", wake=True, sender="123456789")
+        later_at_ev.get_messages = lambda: [At(qq="100000009")]
+        await plugin.judge_active_reply(later_at_ev)
+        # 放行慢裁判返回“回复”
+        slow_done.set()
+        await judge_task
+        self.assertFalse(early_ev.is_at_or_wake_command)
+        self.assertFalse(early_ev.get_extra(JUDGE_REPLY_KEY))
+
+        # 5. 验证“刚发图 → 20秒内接文字提问（绷住了吗）”自动带图，但机器人已回复后不再重复带旧图
+        admin._recent_group_sender_images[(gid, "123456789")] = (
+            time.monotonic(),
+            "https://example.invalid/meme_new.jpg",
+            "[图片]",
+        )
+        followup_txt_ev = FakeEvent("绷住了吗", wake=False, sender="123456789")
+        followup_txt_ev.message_obj = SimpleNamespace(message_id="m_txt_9", raw_message={})
+        req3 = SimpleNamespace(
+            prompt="绷住了吗",
+            system_prompt="",
+            func_tool=ToolSet(tools=[]),
+            extra_user_content_parts=[],
+            image_urls=[],
+        )
+        with patch(
+            "astrbot_plugin_qq_group_fun.group_admin._resolve_patrol_image_path",
+            new=AsyncMock(return_value="data:image/jpeg;base64,BBBB"),
+        ):
+            await plugin.prepare_fun_tools(followup_txt_ev, req3)
+        self.assertEqual(req3.image_urls, ["data:image/jpeg;base64,BBBB"])
+
+        # 机器人回复之后再发普通文字，不应再重复带旧图；但明确说“看图”仍可回看 60 秒内旧图
+        await admin.record_bot_group_activity(
+            group_id=gid,
+            text="绷着呢",
+            event_kind="message",
+            target_qq="123456789",
+            sync_group_context=False,
+            sync_conversation=False,
+            update_interaction=True,
+        )
+        req4 = SimpleNamespace(
+            prompt="那行吧",
+            system_prompt="",
+            func_tool=ToolSet(tools=[]),
+            extra_user_content_parts=[],
+            image_urls=[],
+        )
+        with patch(
+            "astrbot_plugin_qq_group_fun.group_admin._resolve_patrol_image_path",
+            new=AsyncMock(return_value="data:image/jpeg;base64,BBBB"),
+        ):
+            await plugin.prepare_fun_tools(FakeEvent("那行吧", wake=False, sender="123456789"), req4)
+        self.assertEqual(req4.image_urls, [])
+
+        req5 = SimpleNamespace(
+            prompt="看图",
+            system_prompt="",
+            func_tool=ToolSet(tools=[]),
+            extra_user_content_parts=[],
+            image_urls=[],
+        )
+        with patch(
+            "astrbot_plugin_qq_group_fun.group_admin._resolve_patrol_image_path",
+            new=AsyncMock(return_value="data:image/jpeg;base64,BBBB"),
+        ):
+            await plugin.prepare_fun_tools(FakeEvent("看图", wake=True, sender="123456789"), req5)
+        self.assertEqual(req5.image_urls, ["data:image/jpeg;base64,BBBB"])
+
+    async def test_skips_pure_emoji_and_other_directed_messages_and_overrides_empty_mention_waiter(self):
+        """验证单发 🤣 不插话、@他人/引用他人不强行插嘴，以及桥接彻底接管内建 handle_empty_mention 杜绝跨群友劫持。"""
+        from astrbot.api.message_components import At
+        from astrbot.core.star.star_handler import star_handlers_registry
+
+        plugin, provider = make_plugin(probability=100, aliases=["团子"])
+        plugin.config["active_reply_followup_seconds"] = 45
+        plugin.config["_ad_patrol_offense_storage_path"] = ":memory:"
+        admin = plugin._get_group_admin()
+        admin._last_bot_interaction["987654321"] = {
+            "ts": time.monotonic(),
+            "target_qq": "123456789",
+            "target_name": "小花",
+            "text": "团子刚查了目录",
+            "kind": "message",
+        }
+
+        # 1. 热聊窗口内单发纯 Unicode 笑哭 emoji -> 直接跳过不调裁判
+        emoji_ev = FakeEvent("🤣", wake=False, sender="123456789")
+        await plugin.judge_active_reply(emoji_ev)
+        provider.text_chat.assert_not_awaited()
+        self.assertFalse(emoji_ev.is_at_or_wake_command)
+
+        # 2. 群友引用别人并 @ 别人问“何价格” -> 属于他人之间的定向对话，直接跳过不插嘴
+        other_ev = FakeEvent("何价格", wake=False, sender="123456789")
+        other_ev.get_messages = lambda: [
+            Reply(id="8801", sender_id="222333444", sender_nickname="群主", message_str="有没有吃grok5的"),
+            At(qq="222333444"),
+            Plain("何价格"),
+        ]
+        await plugin.judge_active_reply(other_ev)
+        provider.text_chat.assert_not_awaited()
+        self.assertFalse(other_ev.is_at_or_wake_command)
+
+        # 3. 桥接接管 AstrBot 内建 handle_empty_mention：QQ 群空 @ 直接放行主流程并回填 message_str，不触发原 60s waiter
+        orig_called = []
+
+        async def _fake_orig_empty_mention(ev):
+            orig_called.append(ev)
+            yield "should-not-run-for-qq-group"
+
+        fake_meta = SimpleNamespace(
+            handler_module_path="astrbot.builtin_stars.astrbot.main",
+            handler_name="handle_empty_mention",
+            handler=_fake_orig_empty_mention,
+        )
+        group_context = SimpleNamespace(need_active_reply=AsyncMock(return_value=False))
+        core_star = SimpleNamespace(
+            group_chat_context=group_context,
+            group_context_enabled=Mock(return_value=False),
+        )
+        plugin.context.get_registered_star.return_value = SimpleNamespace(star_cls=core_star)
+
+        orig_list = list(star_handlers_registry._handlers)
+        star_handlers_registry._handlers.append(fake_meta)
+        try:
+            self.assertTrue(plugin._ensure_active_reply_bridge())
+            self.assertIsNot(fake_meta.handler, _fake_orig_empty_mention)
+
+            bare_qq_ev = FakeEvent("", wake=True, sender="123456789")
+            bare_qq_ev.get_messages = lambda: [At(qq="100000009")]
+            yielded = []
+            async for item in fake_meta.handler(bare_qq_ev):
+                yielded.append(item)
+            self.assertEqual(yielded, [])
+            self.assertEqual(orig_called, [])
+            self.assertTrue(bare_qq_ev.is_at_or_wake_command)
+            self.assertTrue(bool(bare_qq_ev.message_str.strip()))
+            self.assertIn("987654321", plugin._last_group_wake_ts)
+
+            # 非 QQ 平台或私聊仍保留原生 handle_empty_mention 行为
+            priv_ev = FakeEvent("", wake=True, sender="123456789")
+            priv_ev.get_group_id = lambda: ""
+            priv_yielded = []
+            async for item in fake_meta.handler(priv_ev):
+                priv_yielded.append(item)
+            self.assertEqual(priv_yielded, ["should-not-run-for-qq-group"])
+            self.assertEqual(len(orig_called), 1)
+        finally:
+            if plugin._active_reply_bridge:
+                plugin._active_reply_bridge()
+            self.assertIs(fake_meta.handler, _fake_orig_empty_mention)
+            star_handlers_registry._handlers[:] = orig_list
 
 
 class JudgmentParserTests(unittest.TestCase):
