@@ -634,12 +634,32 @@ class ActiveReplyTests(unittest.IsolatedAsyncioTestCase):
         await plugin.judge_active_reply(annoy_ev)
         provider.text_chat.assert_awaited_once()
         sys_p = provider.text_chat.await_args.kwargs["system_prompt"]
+        user_p = provider.text_chat.await_args.kwargs["prompt"]
         self.assertIn("测试大姐姐", sys_p)
         self.assertIn("可以不回复某些人", sys_p)
+        self.assertIn("身份：普通群友", user_p)
         self.assertTrue(annoy_ev.get_extra(SILENT_SUPPRESSED_KEY))
         self.assertFalse(annoy_ev.is_at_or_wake_command)
         self.assertTrue(annoy_ev.call_llm)
         self.assertEqual(stopped, [True])
+
+        # 1.5 验证普通非 @ 消息判断也与身份联动：固定主人发言会在判断提示中标注“身份：固定主人”
+        provider.text_chat = AsyncMock(return_value=SimpleNamespace(completion_text="回复"))
+        plugin._last_group_wake_ts = {}
+        owner_chat_ev = FakeEvent("今天好累啊", wake=False, sender="88888888")
+        owner_chat_ev.message_obj = SimpleNamespace(
+            message_id="m_owner_chat_1",
+            raw_message={
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": 987654321,
+                "user_id": 88888888,
+                "sender": {"user_id": 88888888, "nickname": "主人", "role": "owner"},
+            },
+        )
+        await plugin.judge_active_reply(owner_chat_ev)
+        provider.text_chat.assert_awaited_once()
+        self.assertIn("身份：固定主人", provider.text_chat.await_args.kwargs["prompt"])
 
         # 2. 固定主人直接 @ -> 绝不进已读不回预判，零延迟直通主流程
         provider.text_chat.reset_mock()

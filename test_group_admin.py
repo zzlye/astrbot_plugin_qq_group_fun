@@ -1869,20 +1869,43 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ev_owner.get_extra(SILENT_SUPPRESSED_KEY, False))
         self.assertEqual("".join(p.text for p in owner_res.chain if isinstance(p, Plain)), "在呢主人")
 
-        # 5. 验证 prepare_fun_tools 注入了自主拒绝、[不回复] 与情绪自主禁言提示
+        # 5. 验证 prepare_fun_tools 注入了与身份联动的自主拒绝、[不回复]、情绪自主禁言以及点歌/点赞/戳人拒绝联动提示，
+        #    且开启自主拒绝时 ExplicitLikeTrigger 对普通群友放回主模型决定、对固定主人仍直通预执行。
         from astrbot.core.agent.tool import FunctionTool
+        from .main import ExplicitLikeTrigger, LIKE_TOOL, MUSIC_PLAY_TOOL, POKE_TOOL
+
         ev_prompt = make_group_event([Plain("放首歌")], sender=MEMBER, role="member", bot=bot)
         req = SimpleNamespace(
             prompt="放首歌",
             system_prompt="人设",
-            func_tool=ToolSet(tools=[FunctionTool(name=BAN_TOOL, description="ban", parameters={})]),
+            func_tool=ToolSet(
+                tools=[
+                    FunctionTool(name=BAN_TOOL, description="ban", parameters={}),
+                    FunctionTool(name=LIKE_TOOL, description="like", parameters={}),
+                    FunctionTool(name=POKE_TOOL, description="poke", parameters={}),
+                    FunctionTool(name=MUSIC_PLAY_TOOL, description="music", parameters={}),
+                ]
+            ),
             extra_user_content_parts=[],
             image_urls=[],
         )
         await plugin.prepare_fun_tools(ev_prompt, req)
-        self.assertIn("被惹烦时自主短时禁言", req.system_prompt)
+        self.assertIn("与身份联动的情绪自主短时禁言", req.system_prompt)
         self.assertIn("不是有求必应的客服或工具人", req.system_prompt)
         self.assertIn("仅输出 [不回复]", req.system_prompt)
+        self.assertIn("对「固定主人」永远温柔偏袒", req.system_prompt)
+        self.assertIn("对「本群群主/管理员」保持礼貌与分寸", req.system_prompt)
+        self.assertIn("重复点同一首歌刷屏", req.system_prompt)
+        self.assertIn("反复要赞", req.system_prompt)
+
+        ExplicitLikeTrigger.config = dict(plugin.config)
+        try:
+            ev_like_member = make_group_event([Plain("给我点10个赞")], sender=MEMBER, role="member", bot=bot)
+            ev_like_owner = make_group_event([Plain("给我点10个赞")], sender=OWNER, role="owner", bot=bot)
+            self.assertFalse(ExplicitLikeTrigger().filter(ev_like_member, {}))
+            self.assertTrue(ExplicitLikeTrigger().filter(ev_like_owner, {}))
+        finally:
+            ExplicitLikeTrigger.config = None
         await plugin.group_admin.close()
 
     async def test_contextual_poke_continuation_consecutive_pokes_and_three_layer_writeback(self):
