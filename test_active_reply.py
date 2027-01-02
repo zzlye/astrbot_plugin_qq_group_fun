@@ -599,6 +599,83 @@ class ActiveReplyTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(fake_meta.handler, _fake_orig_empty_mention)
             star_handlers_registry._handlers[:] = orig_list
 
+    async def test_judge_injects_live_persona_and_supports_wake_silent_ignore_for_regular_members(self):
+        """验证主动回复判断模型自动注入当前人设，且开启已读不回后可按人设前置拦截普通群友的纠缠 @（绝不拦截主人且异常故障放行）。"""
+        from .main import SILENT_SUPPRESSED_KEY
+
+        plugin, provider = make_plugin(probability=100, aliases=["阳乃"])
+        plugin.config["silent_ignore_enabled"] = True
+        plugin.config["owner_qq"] = "88888888"
+        plugin.config["_ad_patrol_offense_storage_path"] = ":memory:"
+        persona_text = (
+            "姓名: 测试大姐姐\n性格: 表面笑眯眯，读空气满分。\n"
+            + ("背景设定内容。" * 180)
+            + "\n如果不爽很烦，可以不回复某些人甚至让他们闭嘴一会。"
+        )
+        plugin.context.persona_mgr = SimpleNamespace(
+            get_default_persona_v3=AsyncMock(return_value={"prompt": persona_text})
+        )
+
+        # 1. 普通群友直接 @ 纠缠 -> 判断模型收到当前人设首尾片段，返回“跳过”时前置彻底已读不回
+        provider.text_chat = AsyncMock(return_value=SimpleNamespace(completion_text="跳过"))
+        stopped = []
+        annoy_ev = FakeEvent("四遍呢?再放四遍嘛", wake=True, sender="123456789")
+        annoy_ev.stop_event = lambda: stopped.append(True)
+        annoy_ev.message_obj = SimpleNamespace(
+            message_id="m_annoy_1",
+            raw_message={
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": 987654321,
+                "user_id": 123456789,
+                "sender": {"user_id": 123456789, "nickname": "纠缠群友", "role": "member"},
+            },
+        )
+        await plugin.judge_active_reply(annoy_ev)
+        provider.text_chat.assert_awaited_once()
+        sys_p = provider.text_chat.await_args.kwargs["system_prompt"]
+        self.assertIn("测试大姐姐", sys_p)
+        self.assertIn("可以不回复某些人", sys_p)
+        self.assertTrue(annoy_ev.get_extra(SILENT_SUPPRESSED_KEY))
+        self.assertFalse(annoy_ev.is_at_or_wake_command)
+        self.assertTrue(annoy_ev.call_llm)
+        self.assertEqual(stopped, [True])
+
+        # 2. 固定主人直接 @ -> 绝不进已读不回预判，零延迟直通主流程
+        provider.text_chat.reset_mock()
+        owner_ev = FakeEvent("在干嘛", wake=True, sender="88888888")
+        owner_ev.message_obj = SimpleNamespace(
+            message_id="m_owner_1",
+            raw_message={
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": 987654321,
+                "user_id": 88888888,
+                "sender": {"user_id": 88888888, "nickname": "主人", "role": "owner"},
+            },
+        )
+        await plugin.judge_active_reply(owner_ev)
+        provider.text_chat.assert_not_awaited()
+        self.assertTrue(owner_ev.get_extra(JUDGE_REPLY_KEY))
+        self.assertFalse(owner_ev.call_llm)
+
+        # 3. 普通群友正常 @ 但判断模型故障超时 -> 故障放行不误吞正常 @
+        provider.text_chat = AsyncMock(side_effect=RuntimeError("timeout"))
+        normal_ev = FakeEvent("今天天气真好", wake=True, sender="123456789")
+        normal_ev.message_obj = SimpleNamespace(
+            message_id="m_norm_1",
+            raw_message={
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": 987654321,
+                "user_id": 123456789,
+                "sender": {"user_id": 123456789, "nickname": "普通群友", "role": "member"},
+            },
+        )
+        await plugin.judge_active_reply(normal_ev)
+        self.assertTrue(normal_ev.get_extra(JUDGE_REPLY_KEY))
+        self.assertFalse(normal_ev.call_llm)
+
 
 class JudgmentParserTests(unittest.TestCase):
     def test_only_exact_decisions_are_accepted(self):

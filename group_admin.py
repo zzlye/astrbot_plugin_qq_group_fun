@@ -7489,11 +7489,13 @@ class GroupAdminService:
             identity, perm_action, allow_private_owner=is_remote
         )
         is_self_ban = False
+        is_mood_ban = False
         if not has_admin_perm:
-            # 严禁普通成员解禁自己、跨群远程操作或禁言他人；仅当开启自愿禁言开关且明确目标为说话人本人时放行。
+            # 严禁普通成员解禁自己、跨群远程操作或禁言他人；仅当开启自愿禁言或自主情绪禁言且目标严格为当前说话人本人时放行。
             self_ban_on = bool(self.config.get("self_ban_enabled", True))
+            mood_ban_on = bool(self.config.get("mood_ban_enabled", False))
             if not (
-                self_ban_on
+                (self_ban_on or mood_ban_on)
                 and not is_remote
                 and not is_unban
                 and identity.verified
@@ -7507,10 +7509,17 @@ class GroupAdminService:
                     identity=identity,
                 )
 
-            # 若消息里明确 @ 了除自己以外的其他群友，一律视为试图禁言他人，直接拒绝。
+            # 若普通成员消息里明确 @ 了其他群友，严防借刀禁言他人：
+            # 仅关闭情绪禁言，或发言里带“禁言/封口/闭嘴/口球/ban”意图时，一律拒绝；情绪禁言且明确锁定发言者本人时才放行。
             mentions, _, _ = extract_explicit_mentions_and_reply(event)
             other_mentions = {m for m in mentions if m != identity.sender_qq}
-            if other_mentions:
+            ev_plain_text = "".join(
+                str(getattr(p, "text", "") or "")
+                for p in (event.get_messages() if hasattr(event, "get_messages") else [])
+                if isinstance(p, Plain)
+            )
+            asks_ban_word = bool(re.search(r"(?:禁言|闭嘴|口球|封口|自闭|ban)", ev_plain_text, re.I))
+            if other_mentions and (not mood_ban_on or asks_ban_word):
                 return await self._finish_admin(
                     event, action_key, "permission_denied",
                     "当前发言者是普通成员，无权要求禁言其他群友（仅可申请禁言自己本人），因此没有执行。",
@@ -7554,6 +7563,8 @@ class GroupAdminService:
                         "普通群友只能申请禁言自己哦，可不能指使我禁言别人呀。",
                         identity=identity,
                     )
+            # 区分是普通成员主动求自禁，还是机器人被惹烦后的自主情绪短时禁言。
+            is_mood_ban = bool(mood_ban_on and (not self_ban_on or not asks_ban_word))
 
         bot = getattr(event, "bot", None)
         if bot is None:
@@ -7634,6 +7645,20 @@ class GroupAdminService:
         self_ban_capped = False
         if is_unban:
             seconds = 0
+        elif is_mood_ban:
+            max_minutes = bounded_int(self.config.get("ban_max_minutes", 1440), 1, 43200, 1440)
+            mood_max_minutes = min(
+                max_minutes,
+                bounded_int(self.config.get("mood_ban_max_minutes", 5), 1, 10, 5),
+            )
+            mood_max_seconds = mood_max_minutes * 60
+            # 情绪自主禁言未指定时长时默认 1 分钟，超出情绪禁言上限时自动截断。
+            if raw_seconds < 0:
+                seconds = min(60, mood_max_seconds)
+            else:
+                if raw_seconds > mood_max_seconds:
+                    self_ban_capped = True
+                seconds = bounded_int(raw_seconds, 10, mood_max_seconds, min(60, mood_max_seconds))
         elif is_self_ban:
             max_minutes = bounded_int(self.config.get("ban_max_minutes", 1440), 1, 43200, 1440)
             self_max_minutes = min(
@@ -7668,7 +7693,7 @@ class GroupAdminService:
             )
             logger.info(
                 "[Q群趣味插件] 已执行%s：group=%s target=%s duration=%ss operator=%s",
-                "普通成员自愿禁言" if is_self_ban else ("解禁" if is_unban else "禁言"),
+                "机器人自主情绪禁言" if is_mood_ban else ("普通成员自愿禁言" if is_self_ban else ("解禁" if is_unban else "禁言")),
                 gid,
                 target,
                 seconds,
@@ -7697,6 +7722,16 @@ class GroupAdminService:
                 is_remote=is_remote,
             )
         dur_text = format_duration_cn(seconds)
+        if is_mood_ban:
+            cap_note = "（已按情绪禁言单次上限截断）" if self_ban_capped else ""
+            return await self._finish_admin(
+                event, action_key, "success",
+                f"已自主将当前烦人的普通群友 {target_name}（QQ {target}）短时禁言 {dur_text}{cap_note}；你可以按当前人设淡定留一句收尾，或直接输出 [不回复] 保持高冷。",
+                f"先安静 {dur_text} 冷静一下吧～",
+                identity=identity,
+                target_gid=gid,
+                is_remote=is_remote,
+            )
         if is_self_ban:
             cap_note = "（已按单次自禁上限截断）" if self_ban_capped else ""
             return await self._finish_admin(

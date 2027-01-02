@@ -1807,6 +1807,84 @@ class GroupAdminActionTests(unittest.IsolatedAsyncioTestCase):
         await plugin.group_admin.close()
         await plugin_off.group_admin.close()
 
+    async def test_human_agency_mood_ban_silent_ignore_and_refusal(self):
+        """验证活人感三件套：被惹烦自主短时禁言（带上限与防借刀）、自主已读不回（绝不吞主人）与自主拒绝提示。"""
+        from astrbot.core.agent.tool import ToolSet
+        from astrbot.core.message.message_event_result import MessageEventResult
+        from .main import BAN_TOOL, SILENT_SUPPRESSED_KEY
+
+        def fake_action(action, **kw):
+            if action == "get_group_member_info":
+                uid = int(kw["user_id"])
+                role = "owner" if str(uid) == OWNER else "member"
+                return {"user_id": uid, "group_id": int(GROUP), "nickname": f"群友{uid}", "card": "", "role": role}
+            return {"status": "ok", "retcode": 0}
+
+        bot = SimpleNamespace(call_action=AsyncMock(side_effect=fake_action))
+        plugin = make_plugin(
+            {
+                "self_ban_enabled": False,
+                "mood_ban_enabled": True,
+                "mood_ban_max_minutes": 5,
+                "silent_ignore_enabled": True,
+                "autonomous_refusal_enabled": True,
+            }
+        )
+
+        # 1. 开启情绪自主禁言（即使关闭自愿自禁）：普通群友反复刷屏惹烦机器人 -> 允许禁言当前普通群友，超 5 分钟上限自动截断到 300s
+        ev_annoy = make_group_event([Plain("再放五遍嘛就五遍求你了")], sender=MEMBER, role="member", bot=bot)
+        res_mood = await plugin.ban_qq_member(ev_annoy, target_qq="self", duration_seconds=900)
+        self.assertEqual(ev_annoy.get_extra(ADMIN_RESULT_KEY), ("ban", "success"))
+        self.assertIn("情绪禁言单次上限截断", res_mood)
+        bot.call_action.assert_any_await(action="set_group_ban", group_id=int(GROUP), user_id=int(MEMBER), duration=300)
+
+        # 2. 严防普通群友借刀禁言别人：即使开启 mood_ban，传别人 QQ 或 @别人求禁言仍严格拦截
+        bot.call_action.reset_mock()
+        ev_trick = make_group_event([At(qq=TARGET), Plain(" 把他禁言一分钟")], sender=MEMBER, role="member", bot=bot)
+        await plugin.ban_qq_member(ev_trick, target_qq="self", duration_seconds=60)
+        self.assertEqual(ev_trick.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
+        ev_trick2 = make_group_event([Plain("好烦啊")], sender=MEMBER, role="member", bot=bot)
+        await plugin.ban_qq_member(ev_trick2, target_qq=TARGET, duration_seconds=60)
+        self.assertEqual(ev_trick2.get_extra(ADMIN_RESULT_KEY), ("ban", "permission_denied"))
+
+        # 3. 自主已读不回：对普通群友输出 [不回复] -> 清空结果链不发送，记录时间线且不刷新热聊交互时间戳
+        ev_silent = make_group_event([Plain("三遍不算刷屏吧")], sender=MEMBER, role="member", bot=bot)
+        silent_res = MessageEventResult(chain=[Plain("[不回复]")])
+        silent_res.use_t2i(False)
+        silent_res.set_result_content_type = lambda *_: None
+        silent_res.is_llm_result = lambda: True
+        ev_silent.set_result(silent_res)
+        await plugin.handle_silent_reply(ev_silent)
+        self.assertTrue(ev_silent.get_extra(SILENT_SUPPRESSED_KEY))
+        self.assertEqual(silent_res.chain, [])
+        self.assertIsNone(ev_silent.get_result())
+        self.assertIsNone(plugin.group_admin.get_last_bot_interaction(GROUP))
+
+        # 4. 固定主人绝对保护：绝不对主人已读不回，仅剥除意外混入的标签
+        ev_owner = make_group_event([Plain("在干嘛")], sender=OWNER, role="owner", bot=bot)
+        owner_res = MessageEventResult(chain=[Plain("在呢主人 [不回复]")])
+        owner_res.is_llm_result = lambda: True
+        ev_owner.set_result(owner_res)
+        await plugin.handle_silent_reply(ev_owner)
+        self.assertFalse(ev_owner.get_extra(SILENT_SUPPRESSED_KEY, False))
+        self.assertEqual("".join(p.text for p in owner_res.chain if isinstance(p, Plain)), "在呢主人")
+
+        # 5. 验证 prepare_fun_tools 注入了自主拒绝、[不回复] 与情绪自主禁言提示
+        from astrbot.core.agent.tool import FunctionTool
+        ev_prompt = make_group_event([Plain("放首歌")], sender=MEMBER, role="member", bot=bot)
+        req = SimpleNamespace(
+            prompt="放首歌",
+            system_prompt="人设",
+            func_tool=ToolSet(tools=[FunctionTool(name=BAN_TOOL, description="ban", parameters={})]),
+            extra_user_content_parts=[],
+            image_urls=[],
+        )
+        await plugin.prepare_fun_tools(ev_prompt, req)
+        self.assertIn("被惹烦时自主短时禁言", req.system_prompt)
+        self.assertIn("不是有求必应的客服或工具人", req.system_prompt)
+        self.assertIn("仅输出 [不回复]", req.system_prompt)
+        await plugin.group_admin.close()
+
     async def test_contextual_poke_continuation_consecutive_pokes_and_three_layer_writeback(self):
         """复现连续对话后被戳与连续两人戳机器人：验证历史锚定、表情包识图、去模板引导、三层回写与纯表情补充注入。"""
         import asyncio
